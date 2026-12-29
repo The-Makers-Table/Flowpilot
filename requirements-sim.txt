@@ -1,0 +1,6 @@
+# Simulation and video (sim/). Tested on Ubuntu 24.04.
+-r requirements.txt
+mujoco>=3.3
+pillow>=10
+matplotlib>=3.8
+pytest>=8

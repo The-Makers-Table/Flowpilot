@@ -28,6 +28,9 @@ Closest approach is with the corner rule. Six longer flights (130 s) from new st
 
 ![Simulated flight paths](docs/images/simulated_paths.png)
 
+![MuJoCo simulation of the two-room flight](docs/images/mujoco_two_rooms.png)
+*The same flight code in the [3D MuJoCo simulation](docs/mujoco_simulation.md): LiDAR points in red, flown path in blue.*
+
 [How the wall-following works, and the failure that led to the corner rule](docs/wall_following.md)
 
 ### Known limitations
@@ -127,14 +130,16 @@ See [`hardware/README.md`](hardware/README.md) for full pinouts, UART overlays, 
 ├── hardware/
 │   └── README.md                      # BOM, GPIO/UART wiring pinouts, power notes & CAD placeholder
 ├── scripts/
+│   ├── setup_mujoco_ubuntu24.sh       # One-command setup of the MuJoCo simulation
 │   ├── build_sitl.sh                  # Builds the ArduCopter simulator used by sim/
 │   ├── setup_autostart.sh             # RPi 5 systemd services + Wi-Fi AP hotspot + mDNS setup
 │   └── setup_rpi_position_hold.sh     # One-time RPi setup for Cube Orange Position-Hold stack
 ├── docs/
 │   ├── dashboard_overview.md          # Architecture & usage of both web GCS dashboards
 │   ├── mtf01p_protocol.md             # MTF-01P serial protocol & binary frame parsing reference
+│   ├── mujoco_simulation.md           # 3D simulation: install, fly, make video, match the real drone
 │   └── position_hold_guide.md         # Complete Cube Orange + RC Position-Hold & Avoidance guide
-├── sim/                               # Simulated indoor flights (ArduCopter SITL + LiDAR ray casting)
+├── sim/                               # Simulated indoor flights: built-in physics or MuJoCo, video
 ├── tests/                             # Fast tests, no hardware or simulator needed
 └── src/
     ├── config.py                      # Central constants & env-var overrides (ports, rates, gains)
@@ -231,6 +236,16 @@ Worlds: `room`, `furnished`, `corridor`, `two_rooms`, `narrow_door`, `dead_end`.
 | ArduCopter firmware, EKF3 and controllers; all code in `src/` that runs in flight | Vehicle physics, IMU, optical flow, rangefinder, walls, RPLidar (1 % noise, 8 Hz) | Airflow near walls, LiDAR tilt, poor floor texture, Raspberry Pi load, the 1 MB custom firmware (the simulator runs a full build) |
 
 The fast tests need no simulator: `pip install pytest && python3 -m pytest tests`.
+
+#### 3D simulation and video (MuJoCo, Ubuntu 24.04)
+
+```bash
+bash scripts/setup_mujoco_ubuntu24.sh && source .venv/bin/activate
+python sim/run_sim.py --physics mujoco --world two_rooms --view --out results/tour
+python sim/render_video.py results/tour --camera chase
+```
+
+MuJoCo replaces the simple built-in physics with a model of this drone's mass, motors and sensors, 3D walls and real contacts. Airframe values are in [`sim/drones/`](sim/drones/); several are assumptions until the real drone is weighed and measured. See [docs/mujoco_simulation.md](docs/mujoco_simulation.md).
 
 ### B. Physical Hardware Bringup (SpeedyBee F405 Mini + RPi 5)
 

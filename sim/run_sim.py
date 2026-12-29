@@ -5,13 +5,19 @@ run_sim.py — Fly the real navigation stack through a simulated indoor space.
 What is real:       ArduCopter (SITL) with this repo's parameters, its EKF3 and
                     controllers; src/start_drone.py; src/auto_navigate.py;
                     src/dashboard/bridge.py.
-What is simulated:  vehicle physics, IMU, optical flow and rangefinder (inside
-                    ArduPilot); walls and the RPLidar (sim/world.py).
-Not modelled:       airflow near walls, LiDAR tilt, poor floor texture, Pi load.
+What is simulated:  vehicle physics, IMU, optical flow, rangefinder, walls, RPLidar.
+Not modelled:       airflow near walls, poor floor texture, Raspberry Pi load.
+
+Two physics engines:
+  --physics builtin  ArduPilot's own simple quadcopter and flat 2D walls. Fast tests.
+  --physics mujoco   MuJoCo: the airframe in sim/drones/*.toml, 3D walls, LiDAR that
+                     tilts with the drone, real contacts, live view and video.
 
 Examples:
   python3 sim/run_sim.py --world two_rooms --dashboard
   python3 sim/run_sim.py --world room --runtime 90 --out results/room
+  python3 sim/run_sim.py --physics mujoco --world two_rooms --view
+  python3 sim/run_sim.py --physics mujoco --drone cube_orange --mission hold --view
 """
 
 import argparse
@@ -55,11 +61,11 @@ def find_sitl(explicit):
 class Truth(threading.Thread):
     """Reads the drone's true pose from SITL, feeds the LiDAR and watches for crashes."""
 
-    def __init__(self, port, world, lidar_port, seed, lidar_fail_at):
+    def __init__(self, port, world, lidar_port, seed, lidar_fail_at, radius=DRONE_RADIUS_M):
         super().__init__(daemon=True)
         self.world, self.lidar_addr = world, ("127.0.0.1", lidar_port)
         self.rng = np.random.default_rng(seed)
-        self.port, self.lidar_fail_at = port, lidar_fail_at
+        self.port, self.lidar_fail_at, self.radius = port, lidar_fail_at, radius
         self.rows, self.crash, self.error = [], None, None
         self.airborne_at = None
         self.stop = threading.Event()
@@ -102,14 +108,15 @@ class Truth(threading.Thread):
             t = now - self.airborne_at if self.airborne_at else -1.0
 
             lidar_dead = self.lidar_fail_at is not None and t >= self.lidar_fail_at
-            if now >= next_scan and not lidar_dead:
+            # lidar_port None: MuJoCo sends the scans itself
+            if self.lidar_addr[1] and now >= next_scan and not lidar_dead:
                 next_scan = now + 1.0 / LIDAR_HZ
                 sock.sendto(self.world.scan(x, y, m.yaw, self.rng).tobytes(), self.lidar_addr)
 
             clear = self.world.clearance(x, y)
             self.rows.append((round(t, 3), x, y, z, m.roll, m.pitch, m.yaw, clear, mode, armed))
             if self.crash is None and self.airborne_at and (
-                    clear < DRONE_RADIUS_M
+                    clear < self.radius
                     or (prev and self.world.crosses_wall(prev, (x, y)))):
                 self.crash = {"t": round(t, 1), "x": round(x, 2), "y": round(y, 2)}
             prev = (x, y)
@@ -117,7 +124,7 @@ class Truth(threading.Thread):
 
 def summarise(args, truth, nav_exit):
     fly = [r for r in truth.rows if r[3] > 0.8 and r[0] >= 0]
-    out = {"world": args.world, "seed": args.seed, "nav_exit_code": nav_exit,
+    out = {"world": args.world, "physics": args.physics, "seed": args.seed, "nav_exit_code": nav_exit,
            "crash": truth.crash, "truth_error": truth.error,
            "took_off": truth.airborne_at is not None,
            "landed_and_disarmed": bool(truth.rows) and truth.rows[-1][3] < 0.2
@@ -126,11 +133,12 @@ def summarise(args, truth, nav_exit):
         a = np.array([r[:8] for r in fly], dtype=float)
         step = np.hypot(np.diff(a[::10, 1]), np.diff(a[::10, 2]))
         cruise = a[a[:, 0] > 5]
+        target = 1.2 if args.mission == "hold" else 1.0
         out.update(flight_s=round(float(a[-1, 0] - a[0, 0]), 1),
                    distance_m=round(float(step.sum()), 1),
                    min_clearance_m=round(float(a[:, 7].min()), 3),
                    mean_height_m=round(float(cruise[:, 3].mean()), 3) if len(cruise) else None,
-                   height_rms_error_m=round(float(np.sqrt(np.mean((cruise[:, 3] - 1.0) ** 2))), 3)
+                   height_rms_error_m=round(float(np.sqrt(np.mean((cruise[:, 3] - target) ** 2))), 3)
                    if len(cruise) else None)
     out["success"] = bool(out["took_off"] and truth.crash is None and truth.error is None
                           and nav_exit == 0 and out["landed_and_disarmed"])
@@ -150,20 +158,42 @@ def main():
     p.add_argument("--lidar-fail-at", type=float, metavar="S",
                    help="cut the LiDAR this many seconds after takeoff")
     p.add_argument("--instance", type=int, default=0, help="run several at once: 0, 1, 2 ...")
+    g = p.add_argument_group("MuJoCo only")
+    g.add_argument("--physics", choices=("builtin", "mujoco"), default="builtin")
+    g.add_argument("--drone", default="speedybee_f405", help="file name in sim/drones/")
+    g.add_argument("--param", action="append", default=[], metavar="NAME=VALUE",
+                   help="override an ArduPilot parameter for this flight; repeatable")
+    g.add_argument("--view", action="store_true", help="live 3D window")
+    g.add_argument("--mission", choices=("navigate", "hold"), default="navigate",
+                   help="hold: take off, hold position in LOITER for --runtime s, land")
+    g.add_argument("--push", type=float, nargs=4, action="append", default=[],
+                   metavar=("T", "NORTH_N", "EAST_N", "SECONDS"),
+                   help="push the drone T seconds after takeoff with this force; repeatable")
     p.add_argument("--sitl", help="path to the arducopter SITL binary")
     args = p.parse_args()
 
     sitl_bin = find_sitl(args.sitl)
     world = WORLDS[args.world]
+    mj = args.physics == "mujoco"
+    if not mj and (args.view or args.push or args.mission == "hold"):
+        p.error("--view, --push and --mission hold need --physics mujoco")
+    if mj:
+        from sim.mujoco_model import Drone
+        drone = Drone(args.drone)
+        print(drone.describe(), flush=True)
     if args.seed:
         j = np.random.default_rng(args.seed).uniform(-1, 1, 3) * (0.15, 0.15, 5.0)
         world = dataclasses.replace(world, start=tuple(np.add(world.start, j).tolist()))
+    if args.mission == "hold":                # hover in the middle, clear of the walls
+        world = dataclasses.replace(world, start=(1.5, world.start[1] / 2, world.start[2]))
     base = 15760 + 40 * args.instance
     sitl_port, truth_port, bridge_port, lidar_port = base, base + 2, base + 20, base + 21
     dash_port = 8765 + args.instance
     work = Path(tempfile.mkdtemp(prefix="flowpilot_sim_"))
     out = args.out or work
     out.mkdir(parents=True, exist_ok=True)
+    contact = out / "contact.json"
+    contact.unlink(missing_ok=True)
 
     env = dict(os.environ, FC_SERIAL_PORT=f"tcp:127.0.0.1:{sitl_port}", MTF_DOWN_PORT="none",
                RPLIDAR_PORT=f"udp:{lidar_port}", FC_BRIDGE_PORT=str(bridge_port),
@@ -176,15 +206,35 @@ def main():
         procs.append(proc)
         return proc
 
+    # Being terminated must also stop the simulator, or it would keep its ports.
+    signal.signal(signal.SIGTERM, signal.default_int_handler)
     truth, nav_exit = None, None
     try:
         params = f"{REPO}/firmware_config/ardupilot_params.param,{REPO}/sim/sitl_overrides.parm"
-        start("sitl", [sitl_bin, "--model", "quad", "--speedup", "1", "--wipe",
+        model = ["--model", "quad"]
+        if mj:
+            own = work / "airframe.parm"
+            own_params = drone.spec["ardupilot"] | dict(x.split("=") for x in args.param)
+            own.write_text("".join(f"{k} {v}\n" for k, v in own_params.items()))
+            params += f",{own}"
+            fdm = base + 31
+            model = ["--model", "JSON:127.0.0.1", "--sim-port-in", str(base + 30),
+                     "--sim-port-out", str(fdm)]
+            cmd = [sys.executable, "sim/mujoco_sim.py", "--world", args.world, "--drone", args.drone,
+                   "--start", *map(str, world.start), "--port", str(fdm), "--seed", str(args.seed),
+                   "--lidar-port", str(lidar_port), "--out", str(out.resolve())]
+            if args.lidar_fail_at is not None:
+                cmd += ["--lidar-fail-at", str(args.lidar_fail_at)]
+            for push in args.push:
+                cmd += ["--push", *map(str, push)]
+            start("mujoco", cmd + (["--view"] if args.view else []))
+        start("sitl", [sitl_bin, *model, "--speedup", "1", "--wipe",
                        "--base-port", str(base), "--defaults", params,
                        "--home", f"{HOME_LL[0]},{HOME_LL[1]},0,{world.start[2] % 360}"], cwd=work)
         time.sleep(1.0)
         start("start_drone", [sys.executable, "src/start_drone.py"])
-        truth = Truth(truth_port, world, lidar_port, args.seed, args.lidar_fail_at)
+        truth = Truth(truth_port, world, None if mj else lidar_port, args.seed,
+                      args.lidar_fail_at, drone.radius if mj else DRONE_RADIUS_M)
         truth.start()
         if args.dashboard:
             start("dashboard", [sys.executable, "src/dashboard/bridge.py"])
@@ -197,9 +247,18 @@ def main():
                     break
             time.sleep(0.5)
         print(f"World '{world.name}': {world.about}. Taking off when the EKF is ready.", flush=True)
-        nav = start("auto_navigate", [sys.executable, "src/auto_navigate.py",
-                                      "--max-runtime", str(args.runtime)])
+        if args.mission == "hold":
+            nav = start("hold_mission", [sys.executable, "sim/hold_mission.py", "--hold",
+                                         str(args.runtime), "--connect",
+                                         f"tcp:127.0.0.1:{bridge_port}"])
+        else:
+            nav = start("auto_navigate", [sys.executable, "src/auto_navigate.py",
+                                          "--max-runtime", str(args.runtime)])
         while nav.poll() is None and truth.crash is None and truth.error is None:
+            if contact.exists():
+                truth.crash = json.loads(contact.read_text())
+            if mj and procs[0].poll() is not None:
+                truth.error = "MuJoCo stopped (window closed?), see mujoco.log"
             time.sleep(0.2)
         time.sleep(1.5)                       # let the final disarm reach the log
         if nav.poll() is None:

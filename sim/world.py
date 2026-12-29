@@ -3,7 +3,8 @@ world.py — 2D indoor floor plans and a simulated RPLidar A1.
 
 Coordinates are metres in the flight controller's frame: x = north, y = east,
 yaw = clockwise from north.  Walls are vertical, so a floor plan is a list of
-line segments.
+line segments.  Furniture is taller than the flight height: a 2D LiDAR flying at
+1 m looks straight over a normal table.
 """
 
 import math
@@ -26,10 +27,12 @@ class World:
     about: str
     segments: list
     start: tuple                 # x, y, yaw_deg
+    furniture: tuple = ()        # solid boxes: (x1, y1, x2, y2, height, kind)
     _w: np.ndarray = field(init=False, repr=False)
 
     def __post_init__(self):
-        self._w = np.array(self.segments, dtype=float)
+        self._w = np.array(
+            self.segments + [s for f in self.furniture for s in _box(*f[:4])], dtype=float)
 
     def raycast(self, x, y, bearings_rad):
         """Distance to the nearest wall along each bearing (inf if none)."""
@@ -70,9 +73,9 @@ class World:
 
 WORLDS = {w.name: w for w in [
     World("room", "Empty 6 x 5 m room", _box(0, 0, 6, 5), (1.0, 4.4, 0)),
-    World("furnished", "6 x 5 m room with a cupboard against the wall and a table",
-          _box(0, 0, 6, 5) + _box(2.8, 4.2, 3.8, 5) + _box(2.6, 2.0, 3.6, 2.8),
-          (1.0, 4.4, 0)),
+    World("furnished", "6 x 5 m room with a cupboard against the wall and a free-standing shelf",
+          _box(0, 0, 6, 5), (1.0, 4.4, 0),
+          ((2.8, 4.2, 3.8, 5, 1.9, "cupboard"), (2.6, 2.0, 3.6, 2.8, 1.6, "shelf"))),
     World("corridor", "L-shaped corridor, 2 m wide",
           [(0, 0, 8, 0), (8, 0, 8, 7), (8, 7, 6, 7), (6, 7, 6, 2), (6, 2, 0, 2), (0, 2, 0, 0)],
           (1.0, 1.4, 0)),
