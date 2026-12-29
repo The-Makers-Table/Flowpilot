@@ -105,7 +105,7 @@ See [`hardware/README.md`](hardware/README.md) for full pinouts, UART overlays, 
 
 - **OS:** Raspberry Pi OS (64-bit, Bookworm / Debian 12+) or Ubuntu 22.04/24.04
 - **Python:** 3.10+ (tested on Python 3.12)
-- **Firmware:** ArduCopter 4.6.2+ / 4.7.0
+- **Firmware:** ArduCopter 4.6.2+ / 4.7.0. The SpeedyBee F405 Mini needs a [custom build](hardware/README.md#custom-arducopter-firmware-required): its 1 MB standard firmware has no optical flow
 - **Python Libraries** (see [`requirements.txt`](requirements.txt)): `pymavlink`, `pyserial`, `rplidar-roboticia`, `numpy`, `fastapi`, `uvicorn[standard]`, `websockets`
 
 ---
@@ -223,7 +223,7 @@ Worlds: `room`, `furnished`, `corridor`, `two_rooms`, `dead_end`. Each run write
 
 | Real | Simulated | Not modelled |
 |---|---|---|
-| ArduCopter firmware, EKF3 and controllers; all code in `src/` that runs in flight | Vehicle physics, IMU, optical flow, rangefinder, walls, RPLidar (1 % noise, 8 Hz) | Airflow near walls, LiDAR tilt, poor floor texture, Raspberry Pi load |
+| ArduCopter firmware, EKF3 and controllers; all code in `src/` that runs in flight | Vehicle physics, IMU, optical flow, rangefinder, walls, RPLidar (1 % noise, 8 Hz) | Airflow near walls, LiDAR tilt, poor floor texture, Raspberry Pi load, the 1 MB custom firmware (the simulator runs a full build) |
 
 The fast tests need no simulator: `pip install pytest && python3 -m pytest tests`.
 

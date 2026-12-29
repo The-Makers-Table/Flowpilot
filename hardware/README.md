@@ -19,6 +19,20 @@ Used by `src/start_drone.py`, `src/auto_navigate.py`, `src/dashboard/bridge.py`,
 | **Slamtec RPLidar A1** | `/dev/rplidar` (USB udev symlink) @ `115200` | 360° 2D obstacle scan (~8 Hz) |
 | **5V BEC (5.1–5.2 V, ≥ 5 A)** | RPi GPIO Pins 2 & 4 (+5V), 6 & 9 (GND) | Regulated companion power (prevents RPi 5 PMIC brownouts) |
 
+### Custom ArduCopter Firmware (required)
+
+The SpeedyBee F405 Mini is an FPV racing board with only **1 MB of flash**. To fit, ArduPilot's standard build for it leaves out optical flow and the MAVLink rangefinder driver, so **the standard firmware cannot run this project**. This build uses firmware made with the [ArduPilot Custom Firmware Builder](https://custom.ardupilot.org).
+
+Features this project's parameters depend on (names as in ArduPilot 4.7.0 `build_options.py`):
+
+| Feature | Needed for | In the standard build? |
+|---|---|---|
+| `OPTICALFLOW`, `OPTICALFLOW_MAV` | Flow data relayed by the Pi (`FLOW_TYPE=5`) | No |
+| `EKF3_OPTFLOW` | Fusing flow into the position estimate | No |
+| `RANGEFINDER_MAVLINK` | Floor distance relayed by the Pi (`RNGFND1_TYPE=10`) | No |
+
+`GUIDED` mode is always included. MAVLink proximity is left out of this build, which is why the Raspberry Pi does the obstacle avoidance instead of the flight controller.
+
 ### Raspberry Pi 5 UART Overlays (`/boot/firmware/config.txt`)
 
 ```ini
