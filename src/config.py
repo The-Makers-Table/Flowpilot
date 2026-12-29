@@ -120,6 +120,12 @@ CEILING_MIN_M          = 0.40    # 40 cm clearance above drone required
 WALL_FOLLOW_SPEED_MS   = 0.35   # Forward cruise speed (m/s)
 WALL_TARGET_DIST_M     = 0.60   # Desired right-side wall distance (m)
 WALL_P_GAIN            = 0.8    # Proportional gain for wall distance correction
+WALL_YAW_GAIN          = 2.0    # Yaw rate per angle error (1/s) that keeps the wall at 90°
+# The nearest wall point is searched for between these bearings (0° = ahead, 90° = right).
+# Beyond 130° the wall just left behind after a turn would be mistaken for the new one.
+WALL_SEARCH_DEG        = (30.0, 130.0)
+CORNER_ENTER_DEG       = 15.0   # Wall point this far behind 90° = rounding a corner
+CORNER_SPEED_MS        = 0.25   # Slower while rounding a corner
 # The wall ahead becomes the right-hand wall after a turn, so brake at the target
 # standoff plus the stopping distance (~0.25 m at 0.35 m/s, measured in SITL).
 FRONT_BRAKE_DIST_M     = 0.85   # Front obstacle distance that triggers turn

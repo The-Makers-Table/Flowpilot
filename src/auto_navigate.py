@@ -26,14 +26,14 @@ Wall-following algorithm
       file.  If they are older than OBSTACLE_MAX_AGE_S, hover instead of moving.
   2.  Extract:
         front_dist  = minimum of sectors [346°–360°] + [0°–14°]  (±15° cone)
-        right_dist  = minimum of sectors [76°–104°]               (±15° right cone)
-  3.  Compute lateral correction:
-        lateral_vel = WALL_P_GAIN * (right_dist - WALL_TARGET_DIST_M)
-        (positive = move right, toward the wall; negative = move left, away from it)
+        wall point  = distance and bearing of the nearest point on the right side
+  3.  Fly along the wall at right angles to that point, correct the distance to
+      it, and yaw to keep it at 3 o'clock (see wall_follow_command).
   4.  State machine:
-        CRUISE   → forward at WALL_FOLLOW_SPEED_MS, correct lateral drift
-        TURNING  → zero forward, yaw left at TURN_RATE_DEG_S until complete
-        STOP_SAFE→ obstacle on all three sides (dead-end) — hover + alert
+        CRUISE   → wall alongside: forward at WALL_FOLLOW_SPEED_MS
+        CORNER   → wall ended: the same rule circles right around the corner
+        TURNING  → wall ahead: zero forward, yaw left 90°
+        STOP_SAFE→ blocked ahead and left (dead-end) — hover + alert
 
 Usage
 ──────
@@ -59,7 +59,7 @@ import signal
 import sys
 import time
 from enum import Enum, auto
-from typing import List, Optional
+from typing import List, Optional, Tuple
 
 import numpy as np
 from pymavlink import mavutil
@@ -411,6 +411,28 @@ class ObstacleSectors:
                 min_d = d
         return min_d
 
+    def nearest_wall(self) -> Tuple[float, float]:
+        """
+        Distance (m) and bearing (deg, 90 = right) of the nearest wall point on
+        the right-hand side.
+
+        On a flat wall several neighbouring sectors are almost equally close, so
+        LiDAR noise makes the single closest one jump around.  The bearing is
+        therefore the middle of the run of sectors within 10 % of the minimum.
+        """
+        lo, hi = (int(a / config.OBSTACLE_SECTOR_DEG) for a in config.WALL_SEARCH_DEG)
+        d = self._distances[lo:hi]
+        i = min(range(len(d)), key=d.__getitem__)
+        if d[i] >= config.OBSTACLE_MAX_CM:
+            return d[i] / 100.0, 90.0            # nothing in range: fly straight
+        first = last = i
+        while first > 0 and d[first - 1] <= 1.1 * d[i]:
+            first -= 1
+        while last < len(d) - 1 and d[last + 1] <= 1.1 * d[i]:
+            last += 1
+        middle = lo + (first + last + 1) / 2     # +1: sector k spans k to k + 1
+        return d[i] / 100.0, middle * config.OBSTACLE_SECTOR_DEG
+
     @property
     def has_data(self) -> bool:
         return self._fresh
@@ -475,8 +497,32 @@ def takeoff(mav: mavutil.mavfile, target_alt_m: float = config.TAKEOFF_ALT_M) ->
 # WALL-FOLLOWING STATE MACHINE
 # ─────────────────────────────────────────────────────────────────────────────
 
+def wall_follow_command(dist_m: float, bearing_deg: float,
+                        speed_ms: float) -> Tuple[float, float, float]:
+    """
+    Velocity (forward, right) in m/s and yaw rate in rad/s that keep the nearest
+    wall point at WALL_TARGET_DIST_M and at 3 o'clock.
+
+    The motion is the sum of two perpendicular parts:
+      along the wall     constant speed, at right angles to the wall point
+      towards the wall   proportional to the distance error
+    On a straight wall (bearing 90°) this is plain forward flight.  Where the
+    wall ends, the nearest point is the corner itself.  It slips behind 90°, so
+    the "along" direction swings right and the drone circles the corner.
+    """
+    b = math.radians(bearing_deg)
+    toward = config.WALL_P_GAIN * (dist_m - config.WALL_TARGET_DIST_M)
+    toward = max(-0.3, min(0.3, toward))
+    vx = speed_ms * math.sin(b) + toward * math.cos(b)
+    vy = -speed_ms * math.cos(b) + toward * math.sin(b)
+    yaw_rate = config.WALL_YAW_GAIN * (b - math.pi / 2)
+    limit = math.radians(config.TURN_RATE_DEG_S)
+    return vx, vy, max(-limit, min(limit, yaw_rate))
+
+
 class NavState(Enum):
     CRUISE   = auto()   # Moving forward, maintaining right-wall distance
+    CORNER   = auto()   # Right-hand wall ended — circling right around the corner
     TURNING  = auto()   # Yawing left 90° (right-hand rule wall follow)
     STOP_SAFE= auto()   # Dead-end / obstacle all around — hover in place
 
@@ -490,6 +536,7 @@ def wall_follow_loop(mav: mavutil.mavfile,
 
     Right-hand rule:
     - Normally, cruise forward while keeping a wall ~60 cm to the right.
+    - Where that wall ends, circle right around its corner and keep following it.
     - If something appears < FRONT_BRAKE_DIST_M ahead, stop forward motion and
       yaw left by 90° (turn away from the obstacle).
     - If both front AND left are blocked, hover and log a dead-end warning.
@@ -556,10 +603,11 @@ def wall_follow_loop(mav: mavutil.mavfile,
         left_cm  = obs.min_in_cone_cm(270.0, half_width_deg=15.0)
 
         front_m = front_cm / 100.0
-        right_m = right_cm / 100.0
+        wall_m, wall_deg = obs.nearest_wall()
 
         log.info(
-            f"[NAV {state.name}] front={front_cm}cm right={right_cm}cm left={left_cm}cm"
+            f"[NAV {state.name}] front={front_cm}cm right={right_cm}cm left={left_cm}cm "
+            f"wall={wall_m:.2f}m@{wall_deg:.0f}deg"
         )
 
         publish_nav_status(state.name, front_cm=front_cm, right_cm=right_cm,
@@ -567,7 +615,7 @@ def wall_follow_loop(mav: mavutil.mavfile,
 
         # ── State machine ─────────────────────────────────────────────────────
 
-        if state == NavState.CRUISE:
+        if state in (NavState.CRUISE, NavState.CORNER):
             if front_m < config.FRONT_BRAKE_DIST_M:
                 # Obstacle ahead — check if also blocked on left
                 if left_cm < int(config.SIDE_BLOCKED_DIST_M * 100):
@@ -579,18 +627,18 @@ def wall_follow_loop(mav: mavutil.mavfile,
                     turn_start_t = time.monotonic()
                     hover(mav)
             else:
-                # Cruise forward with right-wall correction
-                lateral_err = right_m - config.WALL_TARGET_DIST_M
-                vy = config.WALL_P_GAIN * lateral_err   # positive = drift right (toward wall)
-                vy = max(-0.3, min(0.3, vy))             # clamp lateral correction
-
-                vx = config.WALL_FOLLOW_SPEED_MS
-
-                # Ceiling guard — do not pitch up if ceiling is too close
-                # (vz is zero in cruise, so this is a precaution for altitude hold)
-
-                log.debug(f"CRUISE: vx={vx:.2f} vy={vy:.2f}")
-                send_velocity_body(mav, vx_ms=vx, vy_ms=vy, vz_ms=0.0)
+                # Follow the wall, or the corner where it ends
+                cornering = wall_deg > 90.0 + config.CORNER_ENTER_DEG
+                new_state = NavState.CORNER if cornering else NavState.CRUISE
+                if new_state != state:
+                    log.info("Wall ends on the right — rounding the corner" if cornering
+                             else "Wall alongside again — resuming CRUISE")
+                    state = new_state
+                vx, vy, yaw_rate = wall_follow_command(
+                    wall_m, wall_deg,
+                    config.CORNER_SPEED_MS if cornering else config.WALL_FOLLOW_SPEED_MS)
+                send_velocity_body(mav, vx_ms=vx, vy_ms=vy, vz_ms=0.0,
+                                   yaw_rate_rads=yaw_rate)
                 last_cmd_t = time.monotonic()
 
         elif state == NavState.TURNING:

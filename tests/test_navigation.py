@@ -65,7 +65,7 @@ def heartbeat(mode, armed=True):
                            base_mode=128 if armed else 0)
 
 
-@pytest.mark.parametrize("name", ["room", "furnished", "corridor", "two_rooms"])
+@pytest.mark.parametrize("name", ["room", "furnished", "corridor", "two_rooms", "narrow_door"])
 def test_follows_walls_without_touching_them(name, monkeypatch):
     d = IdealDrone(WORLDS[name], monkeypatch)
     assert an.wall_follow_loop(d, d.lidar(), 120, NEVER) is True
@@ -119,3 +119,47 @@ def test_failed_takeoff_is_reported(monkeypatch):
         recv_match=lambda **k: SimpleNamespace(result=4))
     assert an.takeoff(mav) is False
     assert calls
+
+
+def sectors(**at):
+    """Obstacle array that is empty except for {bearing_deg: cm}."""
+    obs = an.ObstacleSectors("unused")
+    for deg, cm in at.items():
+        obs._distances[int(int(deg[1:]) / config.OBSTACLE_SECTOR_DEG)] = cm
+    return obs
+
+
+def test_wall_alongside_means_straight_flight():
+    vx, vy, yaw = an.wall_follow_command(config.WALL_TARGET_DIST_M, 90, 0.35)
+    assert (vx, vy, yaw) == pytest.approx((0.35, 0, 0))
+
+
+def test_corner_behind_means_swing_and_yaw_right():
+    vx, vy, yaw = an.wall_follow_command(config.WALL_TARGET_DIST_M, 120, 0.25)
+    assert vx > 0 and vy > 0 and yaw > 0
+
+
+def test_too_close_on_the_diagonal_backs_away():
+    """The old rule was blind here: this is how it hit door frames."""
+    b = math.radians(45)
+    vx, vy, yaw = an.wall_follow_command(0.3, 45, 0.25)
+    assert vx * math.cos(b) + vy * math.sin(b) < 0      # moving away from the point
+    assert yaw < 0
+
+
+def test_nearest_wall_centres_on_a_flat_wall_and_ignores_the_left():
+    obs = sectors(d80=61, d85=60, d90=61, d95=62, d270=30)
+    dist, bearing = obs.nearest_wall()
+    assert dist == 0.60 and bearing == pytest.approx(90)
+    assert sectors().nearest_wall() == (config.OBSTACLE_MAX_CM / 100, 90.0)
+
+
+@pytest.mark.parametrize("name, region", [
+    ("two_rooms", lambda x, y: x > 7),       # through the doorway, far side of room 2
+    ("corridor", lambda x, y: y > 5),        # around the bend, end of the second leg
+])
+def test_rounds_corners_and_reaches_the_far_end(name, region, monkeypatch):
+    d = IdealDrone(WORLDS[name], monkeypatch)
+    an.wall_follow_loop(d, d.lidar(), 120, NEVER)
+    assert any(region(x, y) for x, y in d.path)
+    assert min(d.world.clearance(x, y) for x, y in d.path) > 0.45

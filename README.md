@@ -17,20 +17,25 @@ A lightweight, pure-Python autonomous indoor drone stack running on a **Raspberr
 
 20 simulated flights of 60 s each, five per floor plan. Start position varied by up to 0.15 m and heading by up to 5° (`python3 sim/evaluate.py --seeds 5`). A flight fails if the drone's centre comes within 0.18 m of a wall.
 
-| World | Flights without a crash | Closest approach | Mean distance flown | Height error (RMS) |
-|---|---|---|---|---|
-| Empty room | 5 / 5 | 0.47 m | 17.5 m | 7 cm |
-| L-shaped corridor | 5 / 5 | 0.23 m | 16.4 m | 8 cm |
-| Two rooms with a doorway | 4 / 5 | 0.11 m | 15.0 m | 8 cm |
-| Furnished room | 1 / 5 | 0.10 m | 11.0 m | 8 cm |
+| World | Without the corner rule | With the corner rule | Closest approach |
+|---|---|---|---|
+| Empty room | 5 / 5 | 5 / 5 | 0.47 m |
+| L-shaped corridor | 5 / 5 | 5 / 5 | 0.47 m |
+| Two rooms, 1.4 m doorway | 4 / 5 | 5 / 5 | 0.47 m |
+| Furnished room | 1 / 5 | 5 / 5 | 0.47 m |
+
+Closest approach is with the corner rule. Six longer flights (130 s) from new starts also finished without a crash, covering 32–37 m each and never closer than 0.48 m.
 
 ![Simulated flight paths](docs/images/simulated_paths.png)
 
+[How the wall-following works, and the failure that led to the corner rule](docs/wall_following.md)
+
 ### Known limitations
 
-- **Corners where the right-hand wall ends** (doorways, furniture). The controller turns left at a wall ahead but has no rule for turning right around a corner. It slides sideways towards the gap instead, and neither the front nor the right LiDAR cone covers the diagonal. This caused all five failed flights, and is why the drone does not go through the doorway into the second room.
+- **Normal doors are too narrow.** With a 0.6 m wall distance the drone needs an opening of about 1.2 m. It passes narrower ones by safely.
+- **Free-standing objects.** If the wall it follows belongs to a table or pillar, it circles that object forever. This is inherent to wall-following.
 - **Narrow dead ends.** The drone stops and hovers safely, but does not turn back.
-- **Do not fly wall-following on hardware near such corners** until the first point is solved.
+- **No map.** It reacts to the current LiDAR scan and does not remember where it has been.
 
 ---
 
@@ -38,7 +43,7 @@ A lightweight, pure-Python autonomous indoor drone stack running on a **Raspberr
 
 - **Pure Python + MAVLink 2 Architecture:** No ROS 2, MAVROS, or C++ build chains — fast boot, low CPU footprint on Raspberry Pi, and easy debugging.
 - **GPS-Free & Compass-Free Indoor Flight:** Seeds a local EKF3 origin (`SET_GPS_GLOBAL_ORIGIN`) and fuses downward **MicoAir MTF-01P** optical flow (`OPTICAL_FLOW`) + ToF floor rangefinder (`DISTANCE_SENSOR`) with gyro yaw integration.
-- **360° LiDAR Obstacle Avoidance & Wall-Following:** Streams 72-sector (5°/sector) **RPLidar A1/A1M8** scans via `OBSTACLE_DISTANCE` and runs a right-hand-rule wall-following state machine (`CRUISE` / `TURNING` / `STOP_SAFE`) in `GUIDED`. Proven in simulation only so far.
+- **360° LiDAR Obstacle Avoidance & Wall-Following:** Streams 72-sector (5°/sector) **RPLidar A1/A1M8** scans via `OBSTACLE_DISTANCE` and runs a right-hand-rule wall-following state machine (`CRUISE` / `CORNER` / `TURNING` / `STOP_SAFE`) in `GUIDED`. Proven in simulation only so far.
 - **Serial-to-TCP MAVLink Multiplexer:** `src/start_drone.py` owns the flight controller UART and shares it with any number of TCP clients (port `5760`) plus shared IPC files (`/tmp/drone_obstacles.bin`, `/tmp/drone_sensors.json`) so navigation controllers and GCS dashboards can run concurrently.
 - **Two Real-Time Web GCS Dashboards (FastAPI + WebSockets):**
   - **3D Telemetry & LiDAR Dashboard (`src/dashboard/bridge.py`):** Three.js 3D drone attitude/position viewer, live 360° LiDAR ring, sensor health, and flight controls.
@@ -219,7 +224,7 @@ python3 sim/run_sim.py --world furnished --dashboard
 python3 sim/run_sim.py --world room --lidar-fail-at 12
 ```
 
-Worlds: `room`, `furnished`, `corridor`, `two_rooms`, `dead_end`. Each run writes the true flight path, a summary and all logs to the folder given by `--out`. With `pip install matplotlib`, `sim/plot_run.py` draws the paths, and `sim/evaluate.py` repeats flights from varied starts.
+Worlds: `room`, `furnished`, `corridor`, `two_rooms`, `narrow_door`, `dead_end`. Each run writes the true flight path, a summary and all logs to the folder given by `--out`. With `pip install matplotlib`, `sim/plot_run.py` draws the paths, and `sim/evaluate.py` repeats flights from varied starts.
 
 | Real | Simulated | Not modelled |
 |---|---|---|
@@ -307,6 +312,8 @@ All serial devices, baud rates, and network ports can be overridden at runtime w
 | `WALL_TARGET_DIST_M` | `0.60 m` | Desired right-wall standoff distance |
 | `WALL_FOLLOW_SPEED_MS` | `0.35 m/s` | Forward cruise velocity in `CRUISE` state |
 | `WALL_P_GAIN` | `0.8` | Proportional gain for lateral wall-distance correction (clamped to `±0.3 m/s`) |
+| `WALL_YAW_GAIN` | `2.0 /s` | How strongly the drone yaws to keep the wall at 3 o'clock |
+| `CORNER_SPEED_MS` | `0.25 m/s` | Speed while rounding a corner |
 | `FRONT_BRAKE_DIST_M` | `0.85 m` | Front cone (`±15°`) distance that triggers a 90° left turn |
 | `TURN_RATE_DEG_S` | `40.0 °/s` | Yaw rate during 90° corner turns |
 | `EKF_SOAK_S` | `8.0 s` | Continuous healthy EKF duration required before arming |
