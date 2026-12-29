@@ -20,11 +20,11 @@ GPS1_TYPE,0                 # No GPS
 EK3_GPS_CHECK,0             # Disable all GPS pre-arm checks (renamed from EK3_GPS_TYPE in 4.6.x)
 
 # ─────────────────────────────────────────────────────────────────────────────
-# OPTICAL FLOW — EKF3 fuses OPTICAL_FLOW_RAD from companion
+# OPTICAL FLOW — EKF3 fuses OPTICAL_FLOW from companion
 # FLOW_TYPE=5 registers a MAVLink optical flow sensor so EKF3 accepts the
-# OPTICAL_FLOW_RAD messages from the Pi as a valid sensor source.
+# OPTICAL_FLOW messages from the Pi as a valid sensor source.
 # ─────────────────────────────────────────────────────────────────────────────
-FLOW_TYPE,5                 # 5 = MAVLink (OPTICAL_FLOW_RAD message from companion)
+FLOW_TYPE,5                 # 5 = MAVLink (OPTICAL_FLOW message from companion)
 EK3_FLOW_USE,1              # 1 = use optical flow when GPS unavailable (always our case)
 
 # ─────────────────────────────────────────────────────────────────────────────

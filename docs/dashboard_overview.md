@@ -6,7 +6,7 @@ This repository includes **two zero-build, pure-Python web dashboards** built wi
 
 ## 1. Full 3D Telemetry & LiDAR Dashboard (`src/dashboard/bridge.py` + `index.html`)
 
-Designed to run **alongside** `src/start_drone.py` without competing for the flight controller's serial port.
+Designed to run **alongside** `src/start_drone.py` without competing for the flight controller's serial port, and at the same time as `src/auto_navigate.py`, whose state it shows in the NAV box.
 
 ### Data Flow
 
@@ -25,7 +25,7 @@ SpeedyBee F405 Mini (/dev/ttyAMA4)
 ### Capabilities
 - **3D Viewport (Three.js r128 + OrbitControls):** Live attitude (roll/pitch/yaw), local NED position, and real-time 360° RPLidar obstacle ring.
 - **Telemetry Sidebar:** Armed state, flight mode, battery voltage/percentage (4S LiPo scale `13.2–16.8 V`), floor/ceiling ToF distances, optical flow quality, and scrolling FC `STATUSTEXT` log.
-- **Flight Controls:** Mode switching (`STABILIZE`, `ALT_HOLD`, `GUIDED`, `GUIDED_NOGPS`, `LOITER`, `LAND`, `RTL`), Arm/Disarm, and full GPS-denied GUIDED takeoff (injects fake EKF origin → `GUIDED` → Arm → `MAV_CMD_NAV_TAKEOFF`).
+- **Flight Controls:** Mode switching (`STABILIZE`, `ALT_HOLD`, `GUIDED`, `LOITER`, `LAND`, `RTL`), Arm/Disarm, and full GPS-denied GUIDED takeoff (injects a fake, non-zero EKF origin → `GUIDED` → Arm → `MAV_CMD_NAV_TAKEOFF`).
 
 ### Run
 ```bash
@@ -46,7 +46,7 @@ A self-contained, single-file FastAPI + embedded mobile-friendly HTML dashboard 
 > Because `drone_server.py` opens the flight controller UART directly, do **not** run it simultaneously with `src/start_drone.py` on the same serial port.
 
 ### Capabilities
-- **One-Tap Takeoff & Auto-Loiter:** Sets fake EKF origin `(0, 0, 0)` → switches to `GUIDED` → arms → climbs to slider target altitude (`0.3–3.0 m`) → monitors `RANGEFINDER` / `GLOBAL_POSITION_INT` in a background thread → automatically switches to `LOITER` once within `±0.10 m`.
+- **One-Tap Takeoff & Auto-Loiter:** Sets a fake EKF origin near `0, 0` (ArduPilot silently rejects exactly `0, 0, 0`) → switches to `GUIDED` → arms → climbs to slider target altitude (`0.3–3.0 m`) → monitors `RANGEFINDER` / `GLOBAL_POSITION_INT` in a background thread → automatically switches to `LOITER` once within `±0.10 m`.
 - **Live EKF Health Flags:** Displays `ATT`, `VEL`, `POS`, and `HGT` bits from `EKF_STATUS_REPORT`.
 - **Emergency Force-Disarm:** Sends `MAV_CMD_COMPONENT_ARM_DISARM` with override magic `21196`.
 

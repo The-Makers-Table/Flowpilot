@@ -2,16 +2,17 @@
 """
 start_drone.py — Sensor Bridge Daemon
 =======================================
-Reads raw MicoLink frames from two MTF-01P sensors and raw scans from the
-RPLidar A1, then packages and forwards them as native MAVLink 2 messages to
-the SpeedyBee F405 Mini flight controller over /dev/ttyAMA4.
+Relays MAVLink from the downward MTF-01P and converts RPLidar A1 scans into
+OBSTACLE_DISTANCE messages for the SpeedyBee F405 Mini flight controller on
+/dev/ttyAMA4.  (The upward MTF-01P is wired but not read yet.)
 
 Thread layout
 ─────────────
-  mtf_down_reader   → reads /dev/ttyAMA0 (floor MTF-01P, 100 Hz raw)
-  mtf_up_reader     → reads /dev/ttyAMA2 (ceiling MTF-01P, 100 Hz raw)
+  mtf_down_relay    → forwards MAVLink bytes from /dev/ttyAMA0 (floor MTF-01P) to the FC
   rplidar_reader    → reads /dev/rplidar  (RPLidar A1 scan loop, ~8 Hz)
-  mavlink_writer    → pops shared state, encodes & sends MAVLink at fixed rates
+  mavlink_writer    → sends OBSTACLE_DISTANCE and publishes the shared sector file
+  mavlink_reader    → drains FC telemetry and fans it out to every TCP client
+  tcp_bridge        → lets several programs share the FC link at the same time
   heartbeat_thread  → sends HEARTBEAT to FC every second
 
 All threads are daemon threads — they die automatically when main() exits.
@@ -20,6 +21,7 @@ The SIGINT handler cleanly requests shutdown before the process terminates.
 
 import logging
 import math
+import os
 import queue
 import signal
 import socket
@@ -32,7 +34,6 @@ from typing import Optional
 import numpy as np
 import serial
 from pymavlink import mavutil
-from rplidar import RPLidar
 
 import config
 
@@ -122,7 +123,7 @@ class LidarState:
 
     def is_stale(self) -> bool:
         with self._lock:
-            return (time.monotonic() - self.timestamp_s) > config.SENSOR_STALE_S
+            return (time.monotonic() - self.timestamp_s) > config.LIDAR_STALE_S
 
 
 # Global shared state objects
@@ -140,27 +141,13 @@ _shutdown = threading.Event()
 #
 # The MTF-01P sensors are configured in "mav_apm" mode via MicoAssistant.
 # In this mode each sensor outputs MAVLink v1 messages on its UART:
-#   • OPTICAL_FLOW   (msg 100) — raw pixel flow + quality  (NOT OPTICAL_FLOW_RAD!)
+#   • OPTICAL_FLOW   (msg 100) — raw pixel flow + quality
 #   • DISTANCE_SENSOR (msg 132) — raw ToF range in cm
 #
-# NOTE: ArduPilot FLOW_TYPE=5 backend (AP_OpticalFlow_MAV) only accepts
-# OPTICAL_FLOW_RAD (msg 106).  The relay thread converts OPTICAL_FLOW →
-# OPTICAL_FLOW_RAD on the fly:
-#
-#   flow_x / flow_y  [dpix = pixels × 10]  →  integrated radians
-#   height           from last DISTANCE_SENSOR message
-#   integration_time from time_usec delta between consecutive flow messages
-#
-# This relay thread:
-#   1. Opens the sensor UART as a MAVLink connection.
-#   2. Receives OPTICAL_FLOW_RAD and DISTANCE_SENSOR packets.
-#   3. Updates the shared MtfState so dashboard / status-reporter still work.
-#   4. Forwards the packets verbatim to the flight controller (if mav_fc is
-#      not None) — the FC cannot tell these came via the Pi rather than from
-#      a sensor wired directly to its serial port.
-#
-# Downward sensor  →  relay_to_fc = True   (flow + rangefinder → EKF)
-# Upward sensor    →  relay_to_fc = False  (ceiling distance, monitoring only)
+# ArduPilot's FLOW_TYPE=5 backend (AP_OpticalFlow_MAV) consumes OPTICAL_FLOW
+# (msg 100) directly, so the bytes are forwarded to the FC without conversion.
+# mavlink_reader_thread picks up the FC's own report of these sensors to fill
+# MtfState for the dashboard and the status reporter.
 
 
 def mtf_mavlink_relay_thread():
@@ -397,6 +384,48 @@ def parse_mtf_stream(port: str, baud: int, state: MtfState,
 # RPLIDAR READER THREAD
 # ─────────────────────────────────────────────────────────────────────────────
 
+def bin_scan(scan) -> np.ndarray:
+    """
+    Bin (quality, angle_deg, distance_mm) measurements into 72 × 5° sectors,
+    keeping the closest return per sector in cm.  Shared by the real RPLidar
+    and the simulated one so both take the same code path.
+    """
+    sectors = np.full(config.OBSTACLE_SECTORS,
+                      config.OBSTACLE_MAX_CM, dtype=np.uint16)
+    for meas in scan:
+        try:
+            quality, angle_deg, dist_mm = meas
+        except (TypeError, ValueError):
+            continue
+        if quality < 10 or dist_mm == 0:
+            continue
+        dist_cm = max(config.OBSTACLE_MIN_CM,
+                      min(config.OBSTACLE_MAX_CM, int(dist_mm / 10.0)))
+        sector_idx = (int(angle_deg / config.OBSTACLE_SECTOR_DEG)
+                      % config.OBSTACLE_SECTORS)
+        if dist_cm < sectors[sector_idx]:
+            sectors[sector_idx] = dist_cm
+    return sectors
+
+
+def udp_lidar_reader_thread(port: int, stop_event: threading.Event) -> None:
+    """
+    Simulation stand-in for the RPLidar: each UDP datagram is one scan, packed
+    as float32 triples of (quality, angle_deg, distance_mm).
+    """
+    sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    sock.bind(("127.0.0.1", port))
+    sock.settimeout(0.5)
+    log.info(f"[LIDAR-SIM] Listening for simulated scans on udp:{port}")
+    while not stop_event.is_set():
+        try:
+            data = sock.recv(65535)
+        except socket.timeout:
+            continue
+        lidar.update(bin_scan(np.frombuffer(data, dtype="<f4").reshape(-1, 3).tolist()))
+    sock.close()
+
+
 def rplidar_reader_thread(stop_event: threading.Event) -> None:
     """
     Reads RPLidar A1 scans and bins them into 72 × 5° sectors.
@@ -405,6 +434,8 @@ def rplidar_reader_thread(stop_event: threading.Event) -> None:
     We convert to cm, clamp to [OBSTACLE_MIN_CM, OBSTACLE_MAX_CM], and keep
     the minimum distance within each 5° sector (worst-case / closest obstacle).
     """
+    from rplidar import RPLidar   # hardware only — not needed in simulation
+
     rplidar_obj: Optional[RPLidar] = None
     ever_scanned = False   # True once the first scan completes successfully
 
@@ -419,27 +450,7 @@ def rplidar_reader_thread(stop_event: threading.Event) -> None:
                 if stop_event.is_set():
                     break
 
-                sectors = np.full(config.OBSTACLE_SECTORS,
-                                  config.OBSTACLE_MAX_CM, dtype=np.uint16)
-
-                for meas in scan:
-                    try:
-                        quality, angle_deg, dist_mm = meas
-                    except (TypeError, ValueError):
-                        continue
-                    if quality < 10 or dist_mm == 0:
-                        continue
-                    dist_cm = max(config.OBSTACLE_MIN_CM,
-                                  min(config.OBSTACLE_MAX_CM,
-                                      int(dist_mm / 10.0)))
-                    sector_idx = (
-                        int(angle_deg / config.OBSTACLE_SECTOR_DEG)
-                        % config.OBSTACLE_SECTORS
-                    )
-                    if dist_cm < sectors[sector_idx]:
-                        sectors[sector_idx] = dist_cm
-
-                lidar.update(sectors)
+                lidar.update(bin_scan(scan))
                 ever_scanned = True
 
         except Exception as exc:
@@ -473,16 +484,28 @@ def _boot_time_ms() -> int:
 
 _PROCESS_START = time.monotonic()
 
-# Raw MAVLink packet bytes from the FC, consumed by the TCP bridge thread.
+# One outgoing queue of raw FC packets per connected TCP client.
 # maxsize=1000 ≈ ~1 second of messages at peak rate — drops on overflow (safe).
-_fc_raw_q: queue.Queue = queue.Queue(maxsize=1000)
+_bridge_queues: dict = {}
+_bridge_lock = threading.Lock()
+
+
+def broadcast_to_clients(raw: bytes) -> None:
+    """Queue one FC packet for every connected client; a slow client only loses its own."""
+    with _bridge_lock:
+        queues = list(_bridge_queues.values())
+    for q in queues:
+        try:
+            q.put_nowait(raw)
+        except queue.Full:
+            pass
 
 
 def mavlink_writer_thread(mav: mavutil.mavfile, stop_event: threading.Event) -> None:
     """
     Regulated send loop — OBSTACLE_DISTANCE only.
 
-    OPTICAL_FLOW_RAD and DISTANCE_SENSOR are now handled directly by
+    OPTICAL_FLOW and DISTANCE_SENSOR are handled directly by
     mtf_mavlink_relay_thread (sensor in mav_apm mode → direct MAVLink relay).
     This thread is responsible only for the RPLidar obstacle sectors at
     OBSTACLE_HZ (10 Hz).
@@ -506,11 +529,11 @@ def mavlink_writer_thread(mav: mavutil.mavfile, stop_event: threading.Event) -> 
         if now >= next_obs_t:
             next_obs_t += obstacle_period
 
-            sectors = lidar.snapshot()
+            # A silent LiDAR must never look like open space.  Send nothing and
+            # let the shared file age out, so auto_navigate.py stops the drone.
             if lidar.is_stale():
-                # No fresh data — report max range (no obstacle)
-                sectors = np.full(config.OBSTACLE_SECTORS,
-                                  config.OBSTACLE_MAX_CM, dtype=np.uint16)
+                continue
+            sectors = lidar.snapshot()
 
             try:
                 mav.mav.obstacle_distance_send(
@@ -530,9 +553,12 @@ def mavlink_writer_thread(mav: mavutil.mavfile, stop_event: threading.Event) -> 
             # ── Shared-file IPC for auto_navigate.py ──────────────────────────
             # PRX1_TYPE is not compiled into this FC build so the FC cannot echo
             # OBSTACLE_DISTANCE back.  Write the 72-element uint16 sector array
-            # to /tmp/drone_obstacles.bin so auto_navigate.py reads it directly.
+            # to a shared file so auto_navigate.py reads it directly.  Write then
+            # rename, so a reader never sees a half-written array.
             try:
-                sectors.tofile("/tmp/drone_obstacles.bin")
+                tmp_path = config.OBSTACLE_FILE + ".tmp"
+                sectors.tofile(tmp_path)
+                os.replace(tmp_path, config.OBSTACLE_FILE)
             except Exception as exc:
                 log.debug(f"[MAV-WRITER] obstacle file write error: {exc}")
 
@@ -546,7 +572,7 @@ def ekf_origin_thread(mav: mavutil.mavfile, stop_event: threading.Event) -> None
     Seeds a fake GPS global origin so ArduPilot accepts Guided-mode velocity
     commands without a real GPS fix.
 
-    Sends SET_GPS_GLOBAL_ORIGIN (MAVLink #48) with lat=lon=alt=0.
+    Sends SET_GPS_GLOBAL_ORIGIN (MAVLink #48) with a dummy, non-zero position.
     Strategy: send aggressively for the first 10 s (every 2 s = 5 sends),
     then back off to every 30 s for periodic EKF-reset recovery.
     SET_HOME_POSITION is sent only ONCE at startup to avoid spamming the FC
@@ -556,8 +582,8 @@ def ekf_origin_thread(mav: mavutil.mavfile, stop_event: threading.Event) -> None
     drains all incoming messages.  Instead we rely on the STATUSTEXT message
     'EKF3 IMU0 origin set' (visible in logs) as proof of acceptance.
     """
-    FAKE_LAT_DEG_E7 = 0
-    FAKE_LON_DEG_E7 = 0
+    FAKE_LAT_DEG_E7 = config.EKF_ORIGIN_LAT_E7
+    FAKE_LON_DEG_E7 = config.EKF_ORIGIN_LON_E7
     FAKE_ALT_MM     = 0
 
     FAST_INTERVAL   = 2.0    # aggressive sends for first 10 s
@@ -627,82 +653,83 @@ def ekf_origin_thread(mav: mavutil.mavfile, stop_event: threading.Event) -> None
 # auto_navigate.py (and Mission Planner / QGC on LAN) can connect as secondary
 # GCS clients without competing for the serial port.
 #
-# Two forwarding directions:
-#   FC → TCP  : mavlink_reader_thread puts raw packet bytes in _fc_raw_q;
-#               bridge drains the queue and sends to all connected clients.
-#   TCP → FC  : bridge reads raw bytes from connected clients and writes
-#               directly to the serial port (mav.write()).
+# Each client gets two threads:
+#   FC → TCP  : sends packets that mavlink_reader_thread queued for this client.
+#   TCP → FC  : reassembles whole MAVLink packets before writing them, so
+#               commands from two clients can never interleave mid-packet.
+
+def _client_sender(client: socket.socket, q: queue.Queue,
+                   closed: threading.Event) -> None:
+    try:
+        while not closed.is_set():
+            try:
+                client.sendall(q.get(timeout=0.5))
+            except queue.Empty:
+                continue
+    except OSError:
+        pass
+    finally:
+        closed.set()
+
+
+def _client_receiver(client: socket.socket, name: str, mav: mavutil.mavfile,
+                     closed: threading.Event) -> None:
+    parser = mavutil.mavlink.MAVLink(None)
+    parser.robust_parsing = True
+    try:
+        while not closed.is_set():
+            try:
+                data = client.recv(4096)
+            except socket.timeout:
+                continue
+            if not data:
+                break
+            for msg in parser.parse_buffer(data) or []:
+                if msg.get_type() != "BAD_DATA":
+                    mav.write(bytes(msg.get_msgbuf()))
+    except OSError:
+        pass
+    finally:
+        closed.set()
+        with _bridge_lock:
+            _bridge_queues.pop(name, None)
+        client.close()
+        log.info(f"[TCP-BRIDGE] Client {name} disconnected")
+
 
 def mavlink_tcp_bridge_thread(mav: mavutil.mavfile,
-                               stop_event: threading.Event) -> None:
-    """
-    MAVLink TCP bridge: multiplexes the serial FC connection to TCP clients.
-    Supports one client at a time (sufficient for auto_navigate.py use case).
-    """
+                              stop_event: threading.Event) -> None:
+    """Accepts any number of TCP clients and shares the serial FC link with them."""
     srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
     srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
     try:
         srv.bind(("0.0.0.0", config.FC_BRIDGE_PORT))
-        srv.listen(1)
+        srv.listen(8)
         srv.settimeout(1.0)
         log.info(f"[TCP-BRIDGE] Listening on port {config.FC_BRIDGE_PORT}")
     except OSError as exc:
         log.error(f"[TCP-BRIDGE] Cannot bind port {config.FC_BRIDGE_PORT}: {exc}")
         return
 
-    client: Optional[socket.socket] = None
-
     while not stop_event.is_set():
-        # ── Accept new client ──────────────────────────────────────────────────
-        if client is None:
-            try:
-                client, addr = srv.accept()
-                client.settimeout(0.05)
-                log.info(f"[TCP-BRIDGE] Client connected from {addr[0]}:{addr[1]}")
-            except socket.timeout:
-                pass
-            except Exception as exc:
-                log.debug(f"[TCP-BRIDGE] accept error: {exc}")
-
-        if client is None:
-            continue
-
-        # ── FC → TCP: drain raw-message queue and forward ──────────────────────
         try:
-            while True:
-                raw = _fc_raw_q.get_nowait()
-                try:
-                    client.sendall(raw)
-                except (BrokenPipeError, ConnectionResetError, OSError):
-                    log.info("[TCP-BRIDGE] Client disconnected")
-                    client.close()
-                    client = None
-                    break
-        except queue.Empty:
-            pass
-
-        # ── TCP → FC: forward client commands to serial ────────────────────────
-        if client is not None:
-            try:
-                data = client.recv(4096)
-                if data:
-                    mav.write(data)  # raw MAVLink bytes → FC serial
-                else:
-                    log.info("[TCP-BRIDGE] Client disconnected (EOF)")
-                    client.close()
-                    client = None
-            except socket.timeout:
-                pass
-            except (BrokenPipeError, ConnectionResetError, OSError):
-                log.info("[TCP-BRIDGE] Client disconnected")
-                client.close()
-                client = None
-            except Exception as exc:
-                log.debug(f"[TCP-BRIDGE] recv error: {exc}")
+            client, addr = srv.accept()
+        except socket.timeout:
+            continue
+        name = f"{addr[0]}:{addr[1]}"
+        client.settimeout(0.5)
+        client.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+        q: queue.Queue = queue.Queue(maxsize=1000)
+        closed = threading.Event()
+        with _bridge_lock:
+            _bridge_queues[name] = q
+        log.info(f"[TCP-BRIDGE] Client connected from {name}")
+        threading.Thread(target=_client_sender, args=(client, q, closed),
+                         daemon=True).start()
+        threading.Thread(target=_client_receiver, args=(client, name, mav, closed),
+                         daemon=True).start()
 
     srv.close()
-    if client:
-        client.close()
 
 
 # ─────────────────────────────────────────────────────────────────────────────
@@ -761,15 +788,20 @@ def mavlink_reader_thread(mav: mavutil.mavfile, stop_event: threading.Event) -> 
                     lvl = logging.WARNING if sev <= 4 else logging.INFO
                     log.log(lvl, f"[FC STATUS] {txt}")
 
-            # Forward raw packet bytes to the TCP bridge for secondary GCS clients
-            try:
-                raw = msg.get_msgbuf()
-                if raw:
-                    _fc_raw_q.put_nowait(bytes(raw))
-            except queue.Full:
-                pass   # drop oldest if bridge consumer is slow
-            except Exception:
-                pass
+            # The FC reports back the sensors it is fusing; use that for display.
+            elif msg_type == "DISTANCE_SENSOR" and msg.orientation == 25:
+                snap = mtf_down.snapshot()
+                mtf_down.update(msg.current_distance * 10, 1, snap["flow_vel_x"],
+                                snap["flow_vel_y"], snap["flow_quality"])
+            elif msg_type == "OPTICAL_FLOW":
+                snap = mtf_down.snapshot()
+                mtf_down.update(snap["distance_mm"], snap["dis_status"],
+                                msg.flow_comp_m_x * 100.0, msg.flow_comp_m_y * 100.0,
+                                msg.quality)
+
+            raw = msg.get_msgbuf()
+            if raw:
+                broadcast_to_clients(bytes(raw))
         except Exception as exc:
             log.debug(f"[MAV-READER] Error: {exc}")
 
@@ -803,12 +835,12 @@ def status_reporter(stop_event: threading.Event) -> None:
 
 def sensor_export_thread(stop_event: threading.Event) -> None:
     """
-    Writes /tmp/drone_sensors.json at 10 Hz so the dashboard bridge can read
+    Writes config.SENSORS_FILE at 10 Hz so the dashboard bridge can read
     floor/ceiling distances and optical-flow quality without needing to listen
     to the GCS->FC MAVLink direction (not echoed on TCP bridge).
     """
     import json
-    EXPORT_PATH = "/tmp/drone_sensors.json"
+    EXPORT_PATH = config.SENSORS_FILE
     while not stop_event.is_set():
         try:
             dn  = mtf_down.snapshot()
@@ -838,8 +870,9 @@ def sensor_export_thread(stop_event: threading.Event) -> None:
                 "flow_vy":      round(dn["flow_vel_y"], 3) if age_dn < config.SENSOR_STALE_S else None,
                 "lidar_scans":  lidar.scan_count,
             }
-            with open(EXPORT_PATH, "w") as f:
+            with open(EXPORT_PATH + ".tmp", "w") as f:
                 json.dump(data, f)
+            os.replace(EXPORT_PATH + ".tmp", EXPORT_PATH)
         except Exception as exc:
             log.debug(f"[sensor_export] {exc}")
         stop_event.wait(0.1)  # 10 Hz
@@ -900,13 +933,18 @@ def main() -> None:
         return t
 
     # Downward sensor: pure byte relay
-    spawn("mtf_down_relay", mtf_mavlink_relay_thread)
+    if config.MTF_DOWN_PORT.lower() != "none":
+        spawn("mtf_down_relay", mtf_mavlink_relay_thread)
 
     # Upward sensor: disabled since pure byte relay hardcodes the port and does not update state
     # spawn("mtf_up_relay", mtf_mavlink_relay_thread,
     #       config.MTF_UP_PORT, config.MTF_UP_BAUD, mtf_up, None, _shutdown)
 
-    spawn("rplidar_reader", rplidar_reader_thread, _shutdown)
+    if config.RPLIDAR_PORT.startswith("udp:"):
+        spawn("lidar_sim_reader", udp_lidar_reader_thread,
+              int(config.RPLIDAR_PORT.split(":")[1]), _shutdown)
+    else:
+        spawn("rplidar_reader", rplidar_reader_thread, _shutdown)
 
     spawn("mavlink_writer", mavlink_writer_thread, mav, _shutdown)
 

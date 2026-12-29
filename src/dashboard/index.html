@@ -185,7 +185,7 @@ canvas{display:block;width:100%!important;height:100%!important}
   <div class="card">
     <div class="ct">Mode</div>
     <div class="mode-grid">
-      <div class="mbtn" onclick="cmd('set_mode',{mode:'GUIDED_NOGPS'})">GUIDED<br>NOGPS</div>
+      <div class="mbtn" onclick="cmd('set_mode',{mode:'GUIDED'})">GUIDED</div>
       <div class="mbtn" onclick="cmd('set_mode',{mode:'STABILIZE'})">STABILIZE</div>
       <div class="mbtn" onclick="cmd('set_mode',{mode:'LOITER'})">LOITER</div>
       <div class="mbtn" onclick="cmd('set_mode',{mode:'ALT_HOLD'})">ALT HOLD</div>
@@ -222,6 +222,7 @@ canvas{display:block;width:100%!important;height:100%!important}
     <div class="hchip"><span class="hl">ALTITUDE</span><span class="hv" id="hudAlt">0.00m</span></div>
     <div class="hchip"><span class="hl">SPEED</span><span class="hv" id="hudSpd">0.00m/s</span></div>
     <div class="hchip"><span class="hl">YAW</span><span class="hv" id="hudYaw">0.0°</span></div>
+    <div class="hchip"><span class="hl">NAV</span><span class="hv" id="hudNav">—</span></div>
   </div>
 </div>
 
@@ -304,6 +305,7 @@ function updateUI(s) {
   // HUD
   document.getElementById('hudAlt').textContent = d.z.toFixed(2)+'m';
   document.getElementById('hudYaw').textContent = d.yaw.toFixed(1)+'°';
+  document.getElementById('hudNav').textContent = s.nav ? s.nav.state : '—';
   const spd = Math.sqrt(d.vx*d.vx + d.vy*d.vy).toFixed(2);
   document.getElementById('hudSpd').textContent = spd+'m/s';
 
@@ -324,21 +326,17 @@ function updateUI(s) {
   document.getElementById('sLidar').className  = 's-val ' + (lp > 10 ? 'ok' : 'bad');
 
   // Log
-  if (s.log && s.log.length) {
-    const lastEntry = s.log[s.log.length - 1];
-    if (!lastEntry._seen) {
-      lastEntry._seen = true;
-      addLog(lastEntry.sev, lastEntry.msg);
-    }
+  // Frames repeat the recent log, so only append entries not shown yet
+  for (const e of s.log || []) {
+    if (e.t > lastLogT) { lastLogT = e.t; addLog(e.sev, e.msg, new Date(e.t * 1000)); }
   }
 }
 
-let _lastLogTs = 0;
-function addLog(sev, msg) {
+let lastLogT = 0;
+function addLog(sev, msg, now = new Date()) {
   const box = document.getElementById('logBox');
   const div = document.createElement('div');
   div.className = 'le ' + sev;
-  const now = new Date();
   const ts = now.toTimeString().slice(0,8);
   div.innerHTML = `<span class="lt">${ts}</span><span class="lm">${msg}</span>`;
   box.appendChild(div);

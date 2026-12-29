@@ -44,8 +44,9 @@ TARGET_ALT = 1.5              # Takeoff altitude in metres
 ALT_TOLERANCE = 0.10          # Within this metres = target reached (±10 cm)
 
 # EKF origin — use 0,0 for indoor no-GPS flight.
-EKF_ORIGIN_LAT = 0.0
-EKF_ORIGIN_LON = 0.0
+# ArduPilot silently rejects an origin of exactly 0,0,0, so use a dummy point near it.
+EKF_ORIGIN_LAT = 0.001        # degrees
+EKF_ORIGIN_LON = 0.001        # degrees
 EKF_ORIGIN_ALT = 0.0
 
 ARM_TIMEOUT  = 15

@@ -229,7 +229,7 @@ def execute_command(cmd: dict) -> dict:
         if action == "arm":
             log.info("CMD: ARM")
             climb_thread_cancel.set()
-            conn.mav.set_gps_global_origin_send(conn.target_system, 0, 0, 0)
+            conn.mav.set_gps_global_origin_send(conn.target_system, 10000, 10000, 0)  # not 0,0,0: ArduPilot rejects it
             time.sleep(0.3)
             mode_id = conn.mode_mapping().get('GUIDED')
             conn.mav.set_mode_send(
@@ -271,7 +271,7 @@ def execute_command(cmd: dict) -> dict:
             climb_thread_cancel.clear()
 
             # 1. Set EKF local origin
-            conn.mav.set_gps_global_origin_send(conn.target_system, 0, 0, 0)
+            conn.mav.set_gps_global_origin_send(conn.target_system, 10000, 10000, 0)  # not 0,0,0: ArduPilot rejects it
             time.sleep(0.3)
 
             # 2. Switch to GUIDED

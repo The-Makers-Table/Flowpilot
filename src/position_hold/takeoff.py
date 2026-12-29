@@ -41,8 +41,9 @@ ALT_TOLERANCE = 0.10          # Within this metres = target reached (±10 cm)
 
 # EKF origin — use 0,0 for indoor no-GPS flight. ArduPilot just needs SOME
 # origin to initialise the EKF position estimate. Lat/lon don't need to be real.
-EKF_ORIGIN_LAT = 0.0          # degrees (0 = dummy indoor origin)
-EKF_ORIGIN_LON = 0.0          # degrees
+# ArduPilot silently rejects an origin of exactly 0,0,0, so use a dummy point near it.
+EKF_ORIGIN_LAT = 0.001        # degrees
+EKF_ORIGIN_LON = 0.001        # degrees
 EKF_ORIGIN_ALT = 0.0          # metres above sea level (0 is fine indoors)
 
 ARM_TIMEOUT  = 15             # seconds to wait for arming

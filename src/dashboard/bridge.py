@@ -3,7 +3,7 @@
 Dashboard Bridge — ROSLess Version
 ====================================
 Reads drone state directly from the MAVLink TCP bridge (start_drone.py)
-and the LiDAR obstacle binary (/tmp/drone_obstacles.bin).
+and the LiDAR obstacle binary (drone_obstacles.bin in DRONE_IPC_DIR, /tmp by default).
 
 No ROS required.
 
@@ -27,7 +27,9 @@ BRIDGE_HOST   = os.environ.get("FC_BRIDGE_HOST", "127.0.0.1")
 BRIDGE_PORT   = int(os.environ.get("FC_BRIDGE_PORT", "5760"))
 DASHBOARD_HOST = os.environ.get("DASHBOARD_HOST", "0.0.0.0")
 DASHBOARD_PORT = int(os.environ.get("DASHBOARD_PORT", "8765"))
-LIDAR_FILE    = "/tmp/drone_obstacles.bin"
+IPC_DIR       = os.environ.get("DRONE_IPC_DIR", "/tmp")
+LIDAR_FILE    = os.path.join(IPC_DIR, "drone_obstacles.bin")
+LIDAR_MAX_AGE_S = 1.0   # hide the ring instead of showing old walls
 DASHBOARD_DIR = Path(__file__).parent
 SECTORS       = 72
 SECTOR_DEG    = 5.0
@@ -51,7 +53,7 @@ mav_conn = None
 
 def _log(sev, msg):
     with _lock:
-        shared["log"].append({"t":round(time.time(),2),"sev":sev,"msg":msg})
+        shared["log"].append({"t":time.time(),"sev":sev,"msg":msg})
         if len(shared["log"]) > MAX_LOG:
             shared["log"].pop(0)
 
@@ -138,6 +140,7 @@ def mavlink_thread():
 
 def read_lidar():
     try:
+        if time.time() - os.path.getmtime(LIDAR_FILE) > LIDAR_MAX_AGE_S: return []
         data = np.fromfile(LIDAR_FILE, dtype=np.uint16)
         if len(data) != SECTORS: return []
         result=[]
@@ -147,7 +150,19 @@ def read_lidar():
         return result
     except: return []
 
-SENSORS_FILE = "/tmp/drone_sensors.json"
+SENSORS_FILE = os.path.join(IPC_DIR, "drone_sensors.json")
+NAV_FILE     = os.path.join(IPC_DIR, "drone_nav.json")
+
+
+def read_nav_status():
+    """Latest navigator state from auto_navigate.py, or None if it is not running."""
+    try:
+        with open(NAV_FILE) as f:
+            data = json.load(f)
+        return data if time.time() - data.get("t", 0) < 1.0 else None
+    except (OSError, ValueError):
+        return None
+
 _last_sensors: dict = {}
 
 def read_sensors_file() -> dict:
@@ -177,6 +192,7 @@ def _build_frame() -> dict:
     with _lock:
         frame = json.loads(json.dumps(shared))
     frame["lidar"] = read_lidar()
+    frame["nav"] = read_nav_status()
     sf = read_sensors_file()
     if sf:
         if sf.get("floor_m")      is not None: frame["sensors"]["floor_m"]     = sf["floor_m"]
@@ -231,15 +247,15 @@ async def ws_ep(ws: WebSocket):
 
 def _set_fake_ekf_origin(mav_ref):
     """
-    Injects a fake GPS global origin (0, 0, 0) into ArduPilot.
+    Injects a fake, non-zero GPS global origin into ArduPilot.
     This creates the local Cartesian map grid required to unlock standard GUIDED mode
     on a drone with no physical GPS module.
     """
     _log("info", "Injecting fake EKF origin to establish indoor local grid…")
     mav_ref.mav.set_gps_global_origin_send(
         mav_ref.target_system,
-        0,                          # latitude  (int32, degrees × 1E7)
-        0,                          # longitude (int32, degrees × 1E7)
+        10000,                      # latitude  (degrees × 1E7) — ArduPilot rejects 0,0,0
+        10000,                      # longitude (degrees × 1E7)
         0,                          # altitude  (int32, mm AMSL)
         int(time.time() * 1000),    # time_usec (ms timestamp)
     )

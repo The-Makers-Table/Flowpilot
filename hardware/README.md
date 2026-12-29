@@ -15,7 +15,7 @@ Used by `src/start_drone.py`, `src/auto_navigate.py`, `src/dashboard/bridge.py`,
 | **SpeedyBee F405 Mini** | `SERIAL2` @ `921600` baud | Flight Controller (ArduCopter 4.6.2 / 4.7.0, Quad-X, no GPS, no compass) |
 | **Raspberry Pi 5** | `/dev/ttyAMA4` (UART4) | Companion computer (sensor bridge, autonomy, web GCS) |
 | **MicoAir MTF-01P (Downward)** | `/dev/ttyAMA0` (UART0) @ `115200` | Optical flow velocity + floor ToF distance (`mav_apm` or MicoLink mode) |
-| **MicoAir MTF-01P (Upward)** | `/dev/ttyAMA2` (UART2) @ `115200` | Ceiling clearance ToF rangefinder |
+| **MicoAir MTF-01P (Upward)** | `/dev/ttyAMA2` (UART2) @ `115200` | Ceiling clearance ToF rangefinder (not read by the software yet) |
 | **Slamtec RPLidar A1** | `/dev/rplidar` (USB udev symlink) @ `115200` | 360° 2D obstacle scan (~8 Hz) |
 | **5V BEC (5.1–5.2 V, ≥ 5 A)** | RPi GPIO Pins 2 & 4 (+5V), 6 & 9 (GND) | Regulated companion power (prevents RPi 5 PMIC brownouts) |
 

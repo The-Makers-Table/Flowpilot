@@ -2,14 +2,18 @@
 """
 auto_navigate.py — Arming & Wall-Following Navigation Controller
 =================================================================
-Connects to the Flight Controller via MAVLink (same serial port as
-start_drone.py, but this script connects in parallel as a second GCS).
+Connects to the Flight Controller through the TCP bridge in start_drone.py,
+alongside any other client such as the dashboard.
 
 Execution sequence
 ──────────────────
   PHASE 0  Wait for FC heartbeat
   PHASE 1  Wait for EKF to become healthy (optical flow + rangefinder valid)
-  PHASE 2  Switch to GUIDED_NOGPS mode
+  PHASE 2  Switch to GUIDED mode
+           (not GUIDED_NOGPS: that mode only runs the attitude controller and
+           ignores velocity setpoints.  GUIDED works without GPS because
+           start_drone.py seeds the EKF origin and optical flow supplies a
+           relative position estimate.)
   PHASE 3  Arm the drone
   PHASE 4  Takeoff to TAKEOFF_ALT_M (1.0 m by default)
   PHASE 5  Wall-following traversal loop (right-hand rule)
@@ -18,16 +22,14 @@ Execution sequence
 Wall-following algorithm
 ────────────────────────
   At each NAV_LOOP_HZ cycle:
-  1.  Read RPLidar obstacle sectors from FC (via DISTANCE message echo)
-      OR directly from start_drone.py's shared lidar state if running on same
-      process.  This script operates standalone, so it reads OBSTACLE_DISTANCE
-      messages reflected back from the FC.
+  1.  Read the 72 obstacle sectors that start_drone.py publishes to a shared
+      file.  If they are older than OBSTACLE_MAX_AGE_S, hover instead of moving.
   2.  Extract:
         front_dist  = minimum of sectors [346°–360°] + [0°–14°]  (±15° cone)
         right_dist  = minimum of sectors [76°–104°]               (±15° right cone)
   3.  Compute lateral correction:
         lateral_vel = WALL_P_GAIN * (right_dist - WALL_TARGET_DIST_M)
-        (positive = drift left, away from wall; negative = drift right, toward wall)
+        (positive = move right, toward the wall; negative = move left, away from it)
   4.  State machine:
         CRUISE   → forward at WALL_FOLLOW_SPEED_MS, correct lateral drift
         TURNING  → zero forward, yaw left at TURN_RATE_DEG_S until complete
@@ -49,14 +51,17 @@ Usage
 """
 
 import argparse
+import json
 import logging
 import math
+import os
 import signal
 import sys
 import time
 from enum import Enum, auto
 from typing import List, Optional
 
+import numpy as np
 from pymavlink import mavutil
 
 import config
@@ -220,21 +225,37 @@ def land(mav: mavutil.mavfile) -> None:
     set_mode(mav, "LAND")
 
 
+def land_and_disarm(mav: mavutil.mavfile, timeout_s: float = 20.0) -> None:
+    """
+    Land and wait for ArduPilot to disarm itself on touchdown.  The motors are
+    only force-stopped if that never happens and the drone is on the floor.
+    """
+    land(mav)
+    deadline = time.monotonic() + timeout_s
+    while time.monotonic() < deadline:
+        msg = mav.recv_match(type="HEARTBEAT", blocking=True, timeout=1.0)
+        if (msg is not None and msg.get_srcSystem() == mav.target_system
+                and not msg.base_mode & mavutil.mavlink.MAV_MODE_FLAG_SAFETY_ARMED):
+            log.info("Landed and disarmed ✓")
+            return
+    alt = get_current_altitude_m(mav)
+    if 0 <= alt < config.TOUCHDOWN_ALT_M:
+        disarm(mav)
+    else:
+        log.error(f"Still armed at {alt:.2f} m — NOT forcing disarm in the air")
+
+
 def get_current_altitude_m(mav: mavutil.mavfile, timeout: float = 2.0) -> float:
     """
-    Returns current altitude in metres from GLOBAL_POSITION_INT or
-    VFR_HUD messages.  Falls back to -1 on timeout.
+    Height above the floor in metres from the downward rangefinder, or -1 on
+    timeout.  VFR_HUD.alt is deliberately not used: it is height above sea
+    level, which is only the same thing if home happens to be at 0 m.
     """
     deadline = time.monotonic() + timeout
     while time.monotonic() < deadline:
-        msg = mav.recv_match(type=["GLOBAL_POSITION_INT", "VFR_HUD"],
-                              blocking=True, timeout=0.5)
-        if msg is None:
-            continue
-        if msg.get_type() == "VFR_HUD":
-            return float(msg.alt)
-        if msg.get_type() == "GLOBAL_POSITION_INT":
-            return float(msg.relative_alt) / 1000.0
+        msg = mav.recv_match(type="DISTANCE_SENSOR", blocking=True, timeout=0.5)
+        if msg is not None and msg.orientation == 25:   # 25 = facing down
+            return msg.current_distance / 100.0
     return -1.0
 
 
@@ -352,31 +373,28 @@ def wait_for_ekf_healthy(mav: mavutil.mavfile, soak_s: float = config.EKF_SOAK_S
 
 class ObstacleSectors:
     """
-    Reads the latest RPLidar obstacle sector array written by start_drone.py
-    to /tmp/drone_obstacles.bin (a 72-element uint16 binary file).
-
-    This avoids depending on the FC to echo OBSTACLE_DISTANCE messages back,
-    which it cannot do since PRX1_TYPE is not compiled into this build.
+    Latest RPLidar sector array, published by start_drone.py as a 72-element
+    uint16 file.  The file is used instead of an FC echo because PRX1_TYPE is
+    not compiled into this firmware build.
     """
-    SHARED_FILE = "/tmp/drone_obstacles.bin"
     EXPECTED_ELEMENTS = config.OBSTACLE_SECTORS
 
-    def __init__(self):
+    def __init__(self, path: str = config.OBSTACLE_FILE):
+        self._path = path
         self._distances: List[int] = [config.OBSTACLE_MAX_CM] * config.OBSTACLE_SECTORS
-        self._updated = False
+        self._fresh = False
 
     def refresh(self) -> None:
-        """Read the latest sector data from the shared file (non-blocking)."""
+        """Read the file; mark the data unusable if it is missing, partial or old."""
+        self._fresh = False
         try:
-            import numpy as np
-            arr = np.fromfile(self.SHARED_FILE, dtype=np.uint16)
-            if len(arr) == self.EXPECTED_ELEMENTS:
-                self._distances = arr.tolist()
-                self._updated = True
-        except FileNotFoundError:
-            pass   # start_drone.py hasn't written yet
-        except Exception as exc:
-            log.debug(f"[OBS] shared-file read error: {exc}")
+            age = time.time() - os.path.getmtime(self._path)
+            arr = np.fromfile(self._path, dtype=np.uint16)
+        except OSError:
+            return
+        if len(arr) == self.EXPECTED_ELEMENTS and age <= config.OBSTACLE_MAX_AGE_S:
+            self._distances = arr.tolist()
+            self._fresh = True
 
     def sector_cm(self, angle_deg: float) -> int:
         """Return the obstacle distance (cm) in the given direction."""
@@ -395,7 +413,18 @@ class ObstacleSectors:
 
     @property
     def has_data(self) -> bool:
-        return self._updated
+        return self._fresh
+
+
+def publish_nav_status(state: str, **distances_cm) -> None:
+    """Share the navigator's state with the dashboard (best effort)."""
+    try:
+        tmp = config.NAV_STATUS_FILE + ".tmp"
+        with open(tmp, "w") as f:
+            json.dump({"t": time.time(), "state": state, **distances_cm}, f)
+        os.replace(tmp, config.NAV_STATUS_FILE)
+    except OSError as exc:
+        log.debug(f"nav status write error: {exc}")
 
 
 # ─────────────────────────────────────────────────────────────────────────────
@@ -421,6 +450,12 @@ def takeoff(mav: mavutil.mavfile, target_alt_m: float = config.TAKEOFF_ALT_M) ->
         param7=target_alt_m,            # target altitude (m)
     )
 
+    ack = mav.recv_match(type="COMMAND_ACK", blocking=True, timeout=3.0,
+                         condition=f"COMMAND_ACK.command=={mavutil.mavlink.MAV_CMD_NAV_TAKEOFF}")
+    if ack is None or ack.result != mavutil.mavlink.MAV_RESULT_ACCEPTED:
+        log.error(f"Takeoff not accepted: {'no reply' if ack is None else ack.result}")
+        return False
+
     log.info("Climbing — waiting for target altitude...")
     deadline = time.monotonic() + 20.0
     while time.monotonic() < deadline:
@@ -432,7 +467,7 @@ def takeoff(mav: mavutil.mavfile, target_alt_m: float = config.TAKEOFF_ALT_M) ->
                 return True
         time.sleep(0.5)
 
-    log.warning("Takeoff timeout — proceeding at current altitude")
+    log.error("Takeoff timeout — target altitude not reached")
     return False
 
 
@@ -449,7 +484,7 @@ class NavState(Enum):
 def wall_follow_loop(mav: mavutil.mavfile,
                      obs: ObstacleSectors,
                      max_runtime_s: float,
-                     shutdown_event) -> None:
+                     shutdown_event) -> bool:
     """
     Main wall-following navigation loop.
 
@@ -458,6 +493,10 @@ def wall_follow_loop(mav: mavutil.mavfile,
     - If something appears < FRONT_BRAKE_DIST_M ahead, stop forward motion and
       yaw left by 90° (turn away from the obstacle).
     - If both front AND left are blocked, hover and log a dead-end warning.
+    - If LiDAR data goes stale, hover; after LIDAR_LOST_LAND_S, give up and land.
+
+    Returns True if the caller should land, or False if the pilot (or the
+    dashboard) changed mode or disarmed, in which case they have control.
     """
     TURN_RATE_RADS = math.radians(config.TURN_RATE_DEG_S)
 
@@ -465,6 +504,7 @@ def wall_follow_loop(mav: mavutil.mavfile,
     turn_start_t = 0.0
     last_cmd_t   = 0.0
     start_t      = time.monotonic()
+    last_lidar_t = start_t
 
     log.info("Wall-following loop started. Ctrl+C to stop.")
 
@@ -489,12 +529,26 @@ def wall_follow_loop(mav: mavutil.mavfile,
                 txt = getattr(msg, "text", "")
                 if sev <= 4:
                     log.warning(f"[FC] {txt}")
+            elif (msg.get_type() == "HEARTBEAT"
+                    and msg.get_srcSystem() == mav.target_system
+                    and msg.get_srcComponent() == config.FC_COMPONENT_ID):
+                armed = msg.base_mode & mavutil.mavlink.MAV_MODE_FLAG_SAFETY_ARMED
+                if msg.custom_mode != COPTER_MODES["GUIDED"] or not armed:
+                    log.warning(f"Mode is now {msg.custom_mode}, armed={bool(armed)} "
+                                "— someone else took control, navigation stopped")
+                    return False
 
         if not obs.has_data:
-            log.debug("No obstacle data yet — start_drone.py not running? — hovering")
+            log.warning("No fresh LiDAR data — hovering")
+            publish_nav_status("NO_LIDAR")
             hover(mav)
+            if time.monotonic() - last_lidar_t > config.LIDAR_LOST_LAND_S:
+                log.error("LiDAR lost — landing")
+                break
             time.sleep(config.NAV_LOOP_S)
             continue
+
+        last_lidar_t = time.monotonic()
 
         # ── Read obstacle distances ───────────────────────────────────────────
         front_cm = obs.min_in_cone_cm(0.0,   half_width_deg=15.0)
@@ -508,12 +562,15 @@ def wall_follow_loop(mav: mavutil.mavfile,
             f"[NAV {state.name}] front={front_cm}cm right={right_cm}cm left={left_cm}cm"
         )
 
+        publish_nav_status(state.name, front_cm=front_cm, right_cm=right_cm,
+                           left_cm=left_cm)
+
         # ── State machine ─────────────────────────────────────────────────────
 
         if state == NavState.CRUISE:
             if front_m < config.FRONT_BRAKE_DIST_M:
                 # Obstacle ahead — check if also blocked on left
-                if left_cm < int(config.FRONT_BRAKE_DIST_M * 100):
+                if left_cm < int(config.SIDE_BLOCKED_DIST_M * 100):
                     log.warning("Blocked front AND left — entering STOP_SAFE")
                     state = NavState.STOP_SAFE
                 else:
@@ -570,6 +627,8 @@ def wall_follow_loop(mav: mavutil.mavfile,
         sleep_s = config.NAV_LOOP_S - elapsed
         if sleep_s > 0:
             time.sleep(sleep_s)
+
+    return True
 
 
 # ─────────────────────────────────────────────────────────────────────────────
@@ -634,8 +693,9 @@ def main():
         sys.exit(0)
 
     # ── Phase 2: GUIDED mode ──────────────────────────────────────────────────
-    if not set_mode(mav, "GUIDED_NOGPS"):
-        log.critical("Cannot switch to GUIDED_NOGPS mode — aborting")
+    if not set_mode(mav, "GUIDED"):
+        log.critical("Cannot switch to GUIDED mode — aborting "
+                     "(needs a seeded EKF origin and healthy optical flow)")
         sys.exit(1)
 
     if args.mode_only:
@@ -668,13 +728,11 @@ def main():
         sys.exit(0)
 
     # ── Phase 4: Takeoff ──────────────────────────────────────────────────────
-    takeoff(mav, target_alt_m=config.TAKEOFF_ALT_M)
+    climbed = takeoff(mav, target_alt_m=config.TAKEOFF_ALT_M)
 
-    if _shutdown:
-        land(mav)
-        time.sleep(6.0)
-        disarm(mav)
-        sys.exit(0)
+    if _shutdown or not climbed:
+        land_and_disarm(mav)
+        sys.exit(0 if climbed else 1)
 
     # ── Phase 5: Wall-following ───────────────────────────────────────────────
     obs = ObstacleSectors()
@@ -684,21 +742,20 @@ def main():
         def is_set(self):
             return _shutdown
 
+    in_control = True
     try:
-        wall_follow_loop(mav, obs, max_runtime_s=args.max_runtime,
-                         shutdown_event=ShutdownEvent())
+        in_control = wall_follow_loop(mav, obs, max_runtime_s=args.max_runtime,
+                                      shutdown_event=ShutdownEvent())
     except Exception as exc:
         log.exception(f"Navigation loop error: {exc}")
-    finally:
-        # ── Phase 6: Land + Disarm ────────────────────────────────────────────
+
+    # ── Phase 6: Land + Disarm ────────────────────────────────────────────────
+    if in_control:
         log.info("Navigation ended — landing")
         hover(mav)
         time.sleep(0.5)
-        land(mav)
-        log.info("Landing... waiting 8 s for touchdown")
-        time.sleep(8.0)
-        disarm(mav)
-        log.info("Disarmed. Bye.")
+        land_and_disarm(mav)
+        log.info("Bye.")
 
 
 if __name__ == "__main__":

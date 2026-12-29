@@ -2,14 +2,44 @@
 
 A lightweight, pure-Python autonomous indoor drone stack running on a **Raspberry Pi 5** (or Pi 4) and communicating with **ArduPilot (ArduCopter)** over raw **MAVLink 2** (`pymavlink`). Designed for **GPS-denied, compass-free, RC-optional indoor flight** using optical flow, Time-of-Flight (ToF) ranging, and 360° 2D LiDAR — with **zero ROS / MAVROS overhead**.
 
+![Dashboard during a simulated wall-following flight](docs/images/dashboard_simulation.png)
+*Dashboard during a simulated flight: ArduCopter in `GUIDED` without GPS, live LiDAR outline, navigator state top right.*
+
+## Project Status
+
+| Capability | Simulation | Real drone |
+|---|---|---|
+| Position hold without GPS (optical flow + rangefinder) | Not measured separately | **Yes**, on the Cube Orange build: it returns to its spot when pushed |
+| Autonomous takeoff, wall-following and landing | Yes, with the limitations below | **Not flown yet** |
+| Hover and land when LiDAR data stops | Yes | Not flown yet |
+
+### Simulation results
+
+20 simulated flights of 60 s each, five per floor plan. Start position varied by up to 0.15 m and heading by up to 5° (`python3 sim/evaluate.py --seeds 5`). A flight fails if the drone's centre comes within 0.18 m of a wall.
+
+| World | Flights without a crash | Closest approach | Mean distance flown | Height error (RMS) |
+|---|---|---|---|---|
+| Empty room | 5 / 5 | 0.47 m | 17.5 m | 7 cm |
+| L-shaped corridor | 5 / 5 | 0.23 m | 16.4 m | 8 cm |
+| Two rooms with a doorway | 4 / 5 | 0.11 m | 15.0 m | 8 cm |
+| Furnished room | 1 / 5 | 0.10 m | 11.0 m | 8 cm |
+
+![Simulated flight paths](docs/images/simulated_paths.png)
+
+### Known limitations
+
+- **Corners where the right-hand wall ends** (doorways, furniture). The controller turns left at a wall ahead but has no rule for turning right around a corner. It slides sideways towards the gap instead, and neither the front nor the right LiDAR cone covers the diagonal. This caused all five failed flights, and is why the drone does not go through the doorway into the second room.
+- **Narrow dead ends.** The drone stops and hovers safely, but does not turn back.
+- **Do not fly wall-following on hardware near such corners** until the first point is solved.
+
 ---
 
 ## Key Features
 
 - **Pure Python + MAVLink 2 Architecture:** No ROS 2, MAVROS, or C++ build chains — fast boot, low CPU footprint on Raspberry Pi, and easy debugging.
-- **GPS-Free & Compass-Free Indoor Flight:** Seeds a local EKF3 origin (`SET_GPS_GLOBAL_ORIGIN`) and fuses downward **MicoAir MTF-01P** optical flow (`OPTICAL_FLOW_RAD`) + ToF floor rangefinder (`DISTANCE_SENSOR`) with gyro yaw integration.
-- **360° LiDAR Obstacle Avoidance & Wall-Following:** Streams 72-sector (5°/sector) **RPLidar A1/A1M8** scans via `OBSTACLE_DISTANCE` and runs a right-hand-rule wall-following state machine (`CRUISE` / `TURNING` / `STOP_SAFE`) in `GUIDED_NOGPS`.
-- **Serial-to-TCP MAVLink Multiplexer:** `src/start_drone.py` owns the flight controller UART and exposes a local TCP MAVLink bridge (`127.0.0.1:5760`) plus shared IPC files (`/tmp/drone_obstacles.bin`, `/tmp/drone_sensors.json`) so navigation controllers and GCS dashboards can run concurrently.
+- **GPS-Free & Compass-Free Indoor Flight:** Seeds a local EKF3 origin (`SET_GPS_GLOBAL_ORIGIN`) and fuses downward **MicoAir MTF-01P** optical flow (`OPTICAL_FLOW`) + ToF floor rangefinder (`DISTANCE_SENSOR`) with gyro yaw integration.
+- **360° LiDAR Obstacle Avoidance & Wall-Following:** Streams 72-sector (5°/sector) **RPLidar A1/A1M8** scans via `OBSTACLE_DISTANCE` and runs a right-hand-rule wall-following state machine (`CRUISE` / `TURNING` / `STOP_SAFE`) in `GUIDED`. Proven in simulation only so far.
+- **Serial-to-TCP MAVLink Multiplexer:** `src/start_drone.py` owns the flight controller UART and shares it with any number of TCP clients (port `5760`) plus shared IPC files (`/tmp/drone_obstacles.bin`, `/tmp/drone_sensors.json`) so navigation controllers and GCS dashboards can run concurrently.
 - **Two Real-Time Web GCS Dashboards (FastAPI + WebSockets):**
   - **3D Telemetry & LiDAR Dashboard (`src/dashboard/bridge.py`):** Three.js 3D drone attitude/position viewer, live 360° LiDAR ring, sensor health, and flight controls.
   - **Minimal Auto-Loiter Control UI (`src/dashboard/drone_server.py`):** Mobile-friendly one-tap `GUIDED` takeoff with automatic transition to `LOITER` optical-flow hold at target altitude.
@@ -24,14 +54,14 @@ A lightweight, pure-Python autonomous indoor drone stack running on a **Raspberr
 flowchart LR
     subgraph SENSORS["Onboard Sensors"]
         MTF_DN["MTF-01P Downward<br/>Optical Flow + Floor ToF<br/>/dev/ttyAMA0 @ 115200"]
-        MTF_UP["MTF-01P Upward<br/>Ceiling ToF<br/>/dev/ttyAMA2 @ 115200"]
+        MTF_UP["MTF-01P Upward<br/>Ceiling ToF (planned, not read yet)<br/>/dev/ttyAMA2 @ 115200"]
         LIDAR["RPLidar A1 / A1M8<br/>360° 2D Scan (~8 Hz)<br/>/dev/rplidar @ 115200"]
     end
 
     subgraph RPI["Raspberry Pi 5 Companion Computer"]
         BRIDGE["src/start_drone.py<br/>Sensor Bridge Daemon<br/>• MTF MAVLink byte relay<br/>• 72-sector LiDAR binning (10 Hz)<br/>• EKF origin seeder + 1 Hz Heartbeat<br/>• TCP MAVLink Bridge (:5760)"]
         IPC["Shared IPC (/tmp)<br/>• drone_obstacles.bin (72×uint16)<br/>• drone_sensors.json (10 Hz)"]
-        NAV["src/auto_navigate.py<br/>Wall-Following Controller<br/>(GUIDED_NOGPS, 10 Hz)"]
+        NAV["src/auto_navigate.py<br/>Wall-Following Controller<br/>(GUIDED, 10 Hz)"]
         DASH["src/dashboard/bridge.py<br/>FastAPI + WebSocket (:8765)<br/>Three.js 3D GCS UI"]
     end
 
@@ -66,7 +96,7 @@ flowchart LR
 | **SpeedyBee F405 Mini** | `SERIAL2` ↔ Pi `/dev/ttyAMA4` @ `921600` (MAVLink 2) | Flight controller (ArduCopter 4.6.2 / 4.7.0, Quad-X) |
 | **Raspberry Pi 5** | 5.1–5.2 V, ≥ 5 A BEC on GPIO Pins 2 & 4 | Companion computer |
 | **MicoAir MTF-01P (Downward)** | `/dev/ttyAMA0` (UART0) @ `115200` (`mav_apm` / MicoLink) | Optical flow velocity + floor ToF range |
-| **MicoAir MTF-01P (Upward)** | `/dev/ttyAMA2` (UART2) @ `115200` | Ceiling clearance ToF range |
+| **MicoAir MTF-01P (Upward)** | `/dev/ttyAMA2` (UART2) @ `115200` | Ceiling clearance ToF range (wired, **not read by the software yet**) |
 | **Slamtec RPLidar A1 / A1M8** | `/dev/rplidar` (USB udev symlink) @ `115200` | 360° 2D obstacle detection |
 
 See [`hardware/README.md`](hardware/README.md) for full pinouts, UART overlays, udev rules, and the **Cube Orange** BOM/wiring.
@@ -92,12 +122,15 @@ See [`hardware/README.md`](hardware/README.md) for full pinouts, UART overlays, 
 ├── hardware/
 │   └── README.md                      # BOM, GPIO/UART wiring pinouts, power notes & CAD placeholder
 ├── scripts/
+│   ├── build_sitl.sh                  # Builds the ArduCopter simulator used by sim/
 │   ├── setup_autostart.sh             # RPi 5 systemd services + Wi-Fi AP hotspot + mDNS setup
 │   └── setup_rpi_position_hold.sh     # One-time RPi setup for Cube Orange Position-Hold stack
 ├── docs/
 │   ├── dashboard_overview.md          # Architecture & usage of both web GCS dashboards
 │   ├── mtf01p_protocol.md             # MTF-01P serial protocol & binary frame parsing reference
 │   └── position_hold_guide.md         # Complete Cube Orange + RC Position-Hold & Avoidance guide
+├── sim/                               # Simulated indoor flights (ArduCopter SITL + LiDAR ray casting)
+├── tests/                             # Fast tests, no hardware or simulator needed
 └── src/
     ├── config.py                      # Central constants & env-var overrides (ports, rates, gains)
     ├── start_drone.py                 # Multi-threaded sensor bridge daemon + TCP MAVLink bridge
@@ -170,28 +203,29 @@ python3 src/tools/upload_params.py --reboot
 
 ## Running the System
 
-### A. Simulation (ArduPilot SITL — No Physical Hardware Required)
+### A. Simulation (No Hardware Required)
 
-You can test the MAVLink bridge, autonomous navigation state machine, and web dashboards against **ArduPilot SITL**:
+`sim/run_sim.py` flies this repository's own code through a simulated floor plan. ArduCopter SITL runs with [`firmware_config/ardupilot_params.param`](firmware_config/ardupilot_params.param), no GPS and no compass, and `start_drone.py`, `auto_navigate.py` and the dashboard run unmodified on top.
 
-1. Start ArduCopter SITL (with optical flow / rangefinder enabled):
-   ```bash
-   sim_vehicle.py -v ArduCopter --console --map
-   ```
-2. Point the stack at SITL's TCP output port using environment variables:
-   ```bash
-   # Terminal 1 — Bridge daemon connected to SITL
-   FC_SERIAL_PORT=tcp:127.0.0.1:5762 python3 src/start_drone.py
+```bash
+# One time: build ArduCopter 4.7.0 SITL (Linux)
+bash scripts/build_sitl.sh
+export ARDUCOPTER_BIN=~/ardupilot/build/sitl/bin/arducopter
 
-   # Terminal 2 — 3D Web GCS Dashboard (http://localhost:8765)
-   python3 src/dashboard/bridge.py
+# Fly, and watch at http://localhost:8765
+python3 sim/run_sim.py --world furnished --dashboard
 
-   # Terminal 3 — Test mode switch / navigation controller
-   python3 src/auto_navigate.py --mode-only --skip-ekf-check
-   ```
+# Cut the LiDAR 12 s after takeoff: the drone hovers, then lands
+python3 sim/run_sim.py --world room --lidar-fail-at 12
+```
 
-> **Note:** When running the minimal dashboard (`src/dashboard/drone_server.py`) standalone against SITL, connect it directly:
-> `FC_SERIAL_PORT=tcp:127.0.0.1:5762 python3 src/dashboard/drone_server.py`
+Worlds: `room`, `furnished`, `corridor`, `two_rooms`, `dead_end`. Each run writes the true flight path, a summary and all logs to the folder given by `--out`. With `pip install matplotlib`, `sim/plot_run.py` draws the paths, and `sim/evaluate.py` repeats flights from varied starts.
+
+| Real | Simulated | Not modelled |
+|---|---|---|
+| ArduCopter firmware, EKF3 and controllers; all code in `src/` that runs in flight | Vehicle physics, IMU, optical flow, rangefinder, walls, RPLidar (1 % noise, 8 Hz) | Airflow near walls, LiDAR tilt, poor floor texture, Raspberry Pi load |
+
+The fast tests need no simulator: `pip install pytest && python3 -m pytest tests`.
 
 ### B. Physical Hardware Bringup (SpeedyBee F405 Mini + RPi 5)
 
@@ -216,7 +250,7 @@ You can test the MAVLink bridge, autonomous navigation state machine, and web da
    ```
 4. **Progressive flight test sequence (Terminal 3):**
    ```bash
-   # 1. Verify EKF + GUIDED_NOGPS mode switch (no arming)
+   # 1. Verify EKF + GUIDED mode switch (no arming)
    python3 src/auto_navigate.py --mode-only
 
    # 2. Verify arming only (PROPS OFF!)
@@ -262,6 +296,7 @@ All serial devices, baud rates, and network ports can be overridden at runtime w
 | `MTF_DOWN_PORT` / `MTF_UP_PORT` | `/dev/ttyAMA0` / `/dev/ttyAMA2` | `config.py`, `start_drone.py` |
 | `RPLIDAR_PORT` | `/dev/rplidar` (`/dev/ttyUSB0` in `position_hold`) | `config.py`, `lidar_bridge.py` |
 | `FC_BRIDGE_HOST` / `FC_BRIDGE_PORT` | `127.0.0.1` / `5760` | `start_drone.py`, `auto_navigate.py`, `dashboard/bridge.py` |
+| `DRONE_IPC_DIR` | `/tmp` | Folder for the shared state files; change it to run several stacks at once |
 | `DASHBOARD_HOST` / `DASHBOARD_PORT` | `0.0.0.0` / `8765` | `dashboard/bridge.py`, `dashboard/drone_server.py` |
 
 ### Key Navigation & Flight Tuning (`src/config.py`)
@@ -272,11 +307,11 @@ All serial devices, baud rates, and network ports can be overridden at runtime w
 | `WALL_TARGET_DIST_M` | `0.60 m` | Desired right-wall standoff distance |
 | `WALL_FOLLOW_SPEED_MS` | `0.35 m/s` | Forward cruise velocity in `CRUISE` state |
 | `WALL_P_GAIN` | `0.8` | Proportional gain for lateral wall-distance correction (clamped to `±0.3 m/s`) |
-| `FRONT_BRAKE_DIST_M` | `0.50 m` | Front cone (`±15°`) distance that triggers a 90° left turn |
+| `FRONT_BRAKE_DIST_M` | `0.85 m` | Front cone (`±15°`) distance that triggers a 90° left turn |
 | `TURN_RATE_DEG_S` | `40.0 °/s` | Yaw rate during 90° corner turns |
 | `EKF_SOAK_S` | `8.0 s` | Continuous healthy EKF duration required before arming |
 | `FLOW_QUALITY_MIN` | `50` | Minimum optical flow quality (`0–255`) |
-| `CEILING_MIN_M` | `0.40 m` | Minimum upward ceiling clearance guard |
+| `CEILING_MIN_M` | `0.40 m` | Planned ceiling guard (**not active yet**) |
 
 ### Key ArduPilot Parameters (`firmware_config/ardupilot_params.param`)
 
@@ -303,4 +338,4 @@ All serial devices, baud rates, and network ports can be overridden at runtime w
 
 ## License
 
-MIT License — see individual headers or add a `LICENSE` file before publishing.
+MIT License — see [LICENSE](LICENSE).
