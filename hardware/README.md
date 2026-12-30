@@ -12,6 +12,7 @@ Used by `src/start_drone.py`, `src/auto_navigate.py`, `src/dashboard/bridge.py`,
 
 | Component | Interface / Port | Role |
 |---|---|---|
+| **Custom frame** | — | Own design in Fusion 360, 10-inch propellers |
 | **SpeedyBee F405 Mini** | `SERIAL2` @ `921600` baud | Flight Controller (ArduCopter 4.6.2 / 4.7.0, Quad-X, no GPS, no compass) |
 | **Raspberry Pi 5** | `/dev/ttyAMA4` (UART4) | Companion computer (sensor bridge, autonomy, web GCS) |
 | **MicoAir MTF-01P (Downward)** | `/dev/ttyAMA0` (UART0) @ `115200` | Optical flow velocity + floor ToF distance (`mav_apm` or MicoLink mode) |
@@ -62,6 +63,7 @@ Used by `src/position_hold/` (`lidar_bridge.py`, `takeoff.py`, `takeoff_avoidanc
 
 | Component | Interface / Port | Role |
 |---|---|---|
+| **S500 frame** | — | 10-inch propellers, 4S LiPo battery |
 | **Cube Orange** | `SERIAL4` (GPS2) @ `921600`, `SERIAL2` (TELEM2) @ `115200` | Flight Controller (ArduCopter) |
 | **Raspberry Pi 4 / 5** | `/dev/ttyAMA0` (GPIO 14 TX / GPIO 15 RX) | Companion computer running `lidar_bridge.py` |
 | **MicoAir MTF-01P** | Wired directly to Cube Orange `SERIAL2` (TELEM2) | Optical flow + downward rangefinder (MAVLink mode) |

@@ -45,7 +45,7 @@ os.environ.setdefault("MAVLINK20", "1")
 from pymavlink import mavutil  # noqa: E402
 
 LIDAR_HZ = 8.0
-DRONE_RADIUS_M = 0.18           # frame + props; closer than this counts as a crash
+DRONE_RADIUS_M = 0.35           # 450 mm frame + 10-inch props; closer counts as a crash
 EARTH_M_PER_DEG = 111319.49
 HOME_LL = (0.001, 0.001)        # near the 0,0 origin that start_drone.py seeds
 
@@ -123,6 +123,7 @@ class Truth(threading.Thread):
 
 
 def summarise(args, truth, nav_exit):
+    goal = WORLDS[args.world].goal
     fly = [r for r in truth.rows if r[3] > 0.8 and r[0] >= 0]
     out = {"world": args.world, "physics": args.physics, "seed": args.seed, "nav_exit_code": nav_exit,
            "crash": truth.crash, "truth_error": truth.error,
@@ -134,6 +135,9 @@ def summarise(args, truth, nav_exit):
         step = np.hypot(np.diff(a[::10, 1]), np.diff(a[::10, 2]))
         cruise = a[a[:, 0] > 5]
         target = 1.2 if args.mission == "hold" else 1.0
+        if goal:
+            out["reached_far_end"] = any(goal[0] < r[1] < goal[2] and goal[1] < r[2] < goal[3]
+                                         for r in fly)
         out.update(flight_s=round(float(a[-1, 0] - a[0, 0]), 1),
                    distance_m=round(float(step.sum()), 1),
                    min_clearance_m=round(float(a[:, 7].min()), 3),

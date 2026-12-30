@@ -28,6 +28,7 @@ class World:
     segments: list
     start: tuple                 # x, y, yaw_deg
     furniture: tuple = ()        # solid boxes: (x1, y1, x2, y2, height, kind)
+    goal: tuple = None           # far area to reach: (x1, y1, x2, y2)
     _w: np.ndarray = field(init=False, repr=False)
 
     def __post_init__(self):
@@ -78,10 +79,10 @@ WORLDS = {w.name: w for w in [
           ((2.8, 4.2, 3.8, 5, 1.9, "cupboard"), (2.6, 2.0, 3.6, 2.8, 1.6, "shelf"))),
     World("corridor", "L-shaped corridor, 2 m wide",
           [(0, 0, 8, 0), (8, 0, 8, 7), (8, 7, 6, 7), (6, 7, 6, 2), (6, 2, 0, 2), (0, 2, 0, 0)],
-          (1.0, 1.4, 0)),
+          (1.0, 1.4, 0), goal=(6, 5, 8, 7)),
     World("two_rooms", "Two rooms joined by a 1.4 m doorway",
           _box(0, 0, 9, 5) + [(4.5, 0, 4.5, 1.8), (4.5, 3.2, 4.5, 5)],
-          (1.0, 4.4, 0)),
+          (1.0, 4.4, 0), goal=(7, 0, 9, 5)),
     World("narrow_door", "Two rooms joined by a normal 0.9 m door (too narrow: passes it by)",
           _box(0, 0, 9, 5) + [(4.5, 0, 4.5, 2.05), (4.5, 2.95, 4.5, 5)],
           (1.0, 4.4, 0)),

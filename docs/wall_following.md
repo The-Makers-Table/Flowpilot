@@ -10,7 +10,7 @@ Keep one hand on the right-hand wall and keep walking. For the drone this become
 
 ## The failure that led to it
 
-The first version measured the wall only straight to the right (±15°) and moved sideways to correct the distance. When the wall ended, the right-hand reading jumped to several metres, so the drone slid right to find it again, towards the corner it had just passed. That corner was on the diagonal, between the forward and right-hand cones, where the code did not look. Five of 20 simulated flights hit a door frame or a piece of furniture this way.
+The first version measured the wall only straight to the right (±15°) and moved sideways to correct the distance. When the wall ended, the right-hand reading jumped to several metres, so the drone slid right to find it again, towards the corner it had just passed. That corner was on the diagonal, between the forward and right-hand cones, where the code did not look. In 9 of 20 simulated flights the propellers would have hit a wall, a door frame or furniture.
 
 ![Before and after the corner rule](images/corner_rule_before_after.png)
 

@@ -52,18 +52,26 @@ Edit [`sim/drones/speedybee_f405.toml`](../sim/drones/speedybee_f405.toml) or [`
 1. Total mass with battery (kitchen scale)
 2. Motor-to-motor distance and propeller size
 3. Motor model and battery, for maximum thrust
-4. The real rate gains (`ATC_RAT_*`) and `MOT_THST_HOVER`
+4. The real gains (`ATC_*`), if they were tuned; the simulation uses ArduPilot's defaults
 
 Mass, centre of gravity and inertia are calculated from the parts list.
 
-**A finding about gains.** With ArduPilot's default rate gains the simulated 0.85 kg drone oscillated about 4 times a second and climbed away. The SpeedyBee file therefore uses lower gains. `ardupilot_params.param` sets no rate gains, so check what the real drone has before any free flight. The simulated gains are not a tune for real hardware.
+### Fly your own CAD model
+
+1. In Fusion 360, right-click the component and choose **Save As Mesh**: STL (binary), unit millimetre. Hide screws and electronics first; the limit is 200,000 triangles per file.
+2. Put the file in `sim/drones/cad/`.
+3. Remove the `#` in front of the `[[cad]]` block at the end of the drone's `.toml` file.
+4. Check it: `python sim/show_drone.py speedybee_f405` makes a picture with four views and prints the size. Correct `rotate_deg` until the front faces forward and the top faces up.
+5. For the video: `python sim/show_drone.py speedybee_f405 --turntable`
+
+The CAD model changes the look only. Mass comes from the parts list, and collisions use a cylinder around the propellers.
 
 ## What is modelled
 
 | Modelled | Not modelled |
 |---|---|
 | Rigid body from the parts list; contacts with walls, floor and furniture | Airflow near walls and ceiling |
-| Motor lag, thrust curve, reaction torque, ground effect, drag | Battery voltage sag |
+| Motor lag, thrust curve, reaction torque, propeller spin-up torque, ground effect, drag | Battery voltage sag |
 | Small random airflow | Propeller vibration |
 | LiDAR: 360 beams at 8 Hz, noise, tilts and moves with the drone during a scan | Glass, mirrors and dark surfaces |
 | Downward range beam with noise | Floor texture: optical flow is computed by ArduPilot from the true motion, plus noise |
@@ -73,16 +81,16 @@ Furniture is taller than the flight height on purpose: a 2D LiDAR flying at 1 m 
 
 ## Results
 
-One 60 s flight per floor plan (85 s for two rooms), SpeedyBee model, no contact with anything:
+Five 60 s flights per floor plan from varied starts, custom-frame model with 10-inch propellers (`python sim/evaluate.py --physics mujoco --jobs 3`):
 
-| World | Distance flown | Closest approach (drone centre to wall) | Height error (RMS) |
-|---|---|---|---|
-| Empty room | 17.2 m | 0.56 m | 8 cm |
-| Furnished room | 16.0 m | 0.56 m | 8 cm |
-| L-shaped corridor | 17.4 m | 0.54 m | 8 cm |
-| Two rooms | 23.3 m | 0.55 m | 8 cm |
+| World | Flights without a crash | Reached the far end | Closest approach | Mean distance flown | Height error (RMS) |
+|---|---|---|---|---|---|
+| Empty room | 5 / 5 | - | 0.47 m | 17.0 m | 8 cm |
+| Furnished room | 5 / 5 | - | 0.47 m | 15.9 m | 8 cm |
+| L-shaped corridor | 5 / 5 | 5 / 5 | 0.44 m | 17.4 m | 8 cm |
+| Two rooms | 5 / 5 | 5 / 5 | 0.47 m | 16.7 m | 8 cm |
 
-Position hold, Cube Orange model: hover wander of about 2 cm (1 sigma) and about 55 cm of movement after a 4 N push lasting 1 s, then back to its place in a few seconds. These are simulated numbers for assumed hardware, **not measurements of the real drone**.
+Position hold, S500 model: hover wander of about 2 cm (1 sigma) and about 60 cm of movement after a 4 N push lasting 1 s, then back to its place in a few seconds. These are simulated numbers for assumed hardware, **not measurements of the real drone**.
 
 ## Problems
 

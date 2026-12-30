@@ -70,6 +70,60 @@ class Drone:
                 f"{self.radius * 2000:.0f} mm across, thrust-to-weight {tw:.1f}")
 
 
+def load_mesh(path):
+    """Triangles (n, 3, 3) from an STL or OBJ file, in the file's own units."""
+    raw = Path(path).read_bytes()
+    if Path(path).suffix.lower() == ".obj":
+        verts, faces = [], []
+        for line in raw.decode(errors="replace").splitlines():
+            w = line.split()
+            if w and w[0] == "v":
+                verts.append([float(v) for v in w[1:4]])
+            elif w and w[0] == "f":
+                i = [int(v.split("/")[0]) for v in w[1:]]
+                i = [k - 1 if k > 0 else len(verts) + k for k in i]
+                faces += [(i[0], i[k], i[k + 1]) for k in range(1, len(i) - 1)]
+        return np.array(verts)[np.array(faces)]
+    n = int.from_bytes(raw[80:84], "little") if len(raw) >= 84 else -1
+    if len(raw) == 84 + 50 * n:                              # binary STL
+        rec = np.dtype([("normal", "<f4", 3), ("v", "<f4", (3, 3)), ("attr", "<u2")])
+        return np.frombuffer(raw, rec, offset=84)["v"].astype(float)
+    v = [w.split()[1:4] for w in raw.decode(errors="replace").splitlines()
+         if w.split()[:1] == ["vertex"]]
+    if not v:
+        raise ValueError(f"{path} is not an STL or OBJ mesh. Export it from Fusion 360 with "
+                         "Save As Mesh (a STEP or F3D file does not work here).")
+    return np.array(v, float).reshape(-1, 3, 3)
+
+
+def _stl(tri):
+    rec = np.zeros(len(tri), [("normal", "<f4", 3), ("v", "<f4", (3, 3)), ("attr", "<u2")])
+    rec["v"] = tri
+    return bytes(80) + len(tri).to_bytes(4, "little") + rec.tobytes()
+
+
+def load_cad(spec):
+    """All [[cad]] bodies, placed in the drone's axes in metres: [(triangles, color)]."""
+    bodies = [(c, load_mesh(DRONE_DIR / c["file"])) for c in spec.get("cad", [])]
+    if not bodies:
+        return []
+    out = []
+    for c, tri in bodies:
+        if len(tri) > 200_000:
+            raise ValueError(f"{c['file']} has {len(tri)} triangles, MuJoCo allows 200000. "
+                             "Export it again with a lower refinement.")
+        x, y, z = np.radians(c.get("rotate_deg", (0, 0, 0)))
+        rx = np.array([[1, 0, 0], [0, math.cos(x), -math.sin(x)], [0, math.sin(x), math.cos(x)]])
+        ry = np.array([[math.cos(y), 0, math.sin(y)], [0, 1, 0], [-math.sin(y), 0, math.cos(y)]])
+        rz = np.array([[math.cos(z), -math.sin(z), 0], [math.sin(z), math.cos(z), 0], [0, 0, 1]])
+        out.append(tri @ (rz @ ry @ rx).T * c.get("unit_mm", 1) / 1000)
+    # Bodies exported from one design share its origin, so centre them together.
+    every = np.concatenate([t.reshape(-1, 3) for t in out])
+    centre = (every.min(0) + every.max(0)) / 2
+    return [(t - centre + np.array(c.get("offset_mm", (0, 0, 0))) / 1000,
+             c.get("color", (0.15, 0.16, 0.18))) for (c, _), t in zip(bodies, out)]
+
+
 def _png(rgb):
     buf = io.BytesIO()
     Image.fromarray(np.clip(rgb, 0, 255).astype(np.uint8)).save(buf, "PNG")
@@ -116,63 +170,100 @@ def _drone_xml(d, start):
     half = math.radians(-yaw) / 2
     ix = d.inertia
     g = []
+    cad = d.spec.get("cad", [])
+    hidden = {p for c in cad for p in c.get("replaces", [])}
+    s500 = d.spec["airframe"].get("style") == "s500"
     # --- collision: legs and one cylinder that covers the propellers
     k = d.arm / math.sqrt(2)
-    for sx, sy, _ in MOTORS:
-        foot = (sx * k * .8, sy * k * .8, d.ground_z + .005)
-        g.append(_geom("sphere", foot, [.005], group=3, friction="0.9 0.02 0.001"))
-        g.append(f'<geom type="capsule" fromto="{sx*k*.62:.4f} {sy*k*.62:.4f} 0 {foot[0]:.4f} '
-                 f'{foot[1]:.4f} {foot[2]:.4f}" size="0.004" rgba="0.13 0.13 0.14 1" group="2" '
+    feet = [(sx * .11, sy * .145) if s500 else (sx * k * .8, sy * k * .8) for sx, sy, _ in MOTORS]
+    for fx, fy in feet:
+        g.append(_geom("sphere", (fx, fy, d.ground_z + .005), [.005], group=3,
+                       friction="0.9 0.02 0.001"))
+
+    def tube(a, b, size, color):
+        ends = " ".join(f"{v:.4f}" for v in (*a, *b))
+        c = " ".join(map(str, color))
+        g.append(f'<geom type="capsule" fromto="{ends}" size="{size}" rgba="{c}" group="2" '
                  'contype="0" conaffinity="0" mass="0"/>')
+
+    if "legs" not in hidden and s500:                # two T-shaped tubes with foam ends
+        for sy in (-1, 1):
+            zf = d.ground_z + .009
+            tube((0, sy * .055, -.012), (0, sy * .145, zf), .008, dark)
+            tube((-.13, sy * .145, zf), (.13, sy * .145, zf), .006, dark)
+            for sx in (-1, 1):
+                tube((sx * .125, sy * .145, zf), (sx * .085, sy * .145, zf), .009, (.2, .2, .22, 1))
+    elif "legs" not in hidden:
+        for fx, fy in feet:
+            tube((fx * .775, fy * .775, 0), (fx, fy, d.ground_z + .005), .004, (.13, .13, .14, 1))
     g.append(_geom("cylinder", (0, 0, d.motor_z + .008), (d.radius, .012), group=3, name="hull"))
     # --- frame
-    g.append(_geom("box", (0, 0, 0), (.055, .026, .0015), carbon))
-    g.append(_geom("box", (0, 0, .024), (.052, .024, .001), carbon))
-    for a in (45, 135):
-        g.append(_geom("box", (0, 0, -.003), (d.arm, .0085, .0025), carbon, euler=(0, 0, a)))
-    # --- flight controller
-    if d.spec["flight_controller"] == "cube":
-        g.append(_geom("box", (0, 0, .030), (.047, .022, .006), dark))
-        g.append(_geom("box", (.005, 0, .045), (.019, .019, .011), (0.95, 0.38, 0.05, 1)))
-        pi_z = .062
+    if "frame" in hidden:
+        pass
+    elif s500:
+        for z in (0, .026):
+            g.append(_geom("cylinder", (0, 0, z), (.075, .001), dark))
+        for sx, sy, _ in MOTORS:                     # arm colours show the front
+            c = (0.80, 0.10, 0.08, 1) if sx > 0 else (0.90, 0.90, 0.90, 1)
+            u, a = np.array([sx, sy]) / math.sqrt(2), 45 * sx * sy
+            g.append(_geom("box", (*(u * (d.arm + .05) / 2), .006), (d.arm / 2 - .02, .012, .006),
+                           c, euler=(0, 0, a)))
+            g.append(_geom("cylinder", (*(u * d.arm), .004), (.021, .005), c))
     else:
-        g.append(_geom("box", (0, 0, .007), (.016, .016, .001), (0.10, 0.12, 0.30, 1)))
-        g.append(_geom("box", (0, 0, .015), (.016, .016, .001), (0.10, 0.12, 0.30, 1)))
-        g.append(_geom("box", (0, 0, .0165), (.004, .004, .001), dark))
-        g.append(_geom("box", (.017, 0, .010), (.003, .008, .004), gold))
-        pi_z = .034
-    # --- Raspberry Pi: board, cooler, USB/Ethernet ports, GPIO header
-    g.append(_geom("box", (0, 0, pi_z), (.0425, .028, .0008), (0.05, 0.42, 0.20, 1)))
-    g.append(_geom("box", (.006, 0, pi_z + .006), (.021, .019, .005), metal))
-    for yy in (-.018, .0, .018):
-        g.append(_geom("box", (-.036, yy, pi_z + .0085), (.009, .0068, .0075), metal))
-    g.append(_geom("box", (.008, .0245, pi_z + .005), (.0255, .0025, .004), dark))
+        g.append(_geom("box", (0, 0, 0), (.055, .026, .0015), carbon))
+        g.append(_geom("box", (0, 0, .024), (.052, .024, .001), carbon))
+        for a in (45, 135):
+            g.append(_geom("box", (0, 0, -.003), (d.arm, .0085, .0025), carbon, euler=(0, 0, a)))
+    pi_z = .062 if d.spec["flight_controller"] == "cube" else .034
+    # --- flight controller
+    if "electronics" not in hidden:
+        if d.spec["flight_controller"] == "cube":
+            g.append(_geom("box", (0, 0, .030), (.047, .022, .006), dark))
+            g.append(_geom("box", (.005, 0, .045), (.019, .019, .011), (0.95, 0.38, 0.05, 1)))
+        else:
+            g.append(_geom("box", (0, 0, .007), (.016, .016, .001), (0.10, 0.12, 0.30, 1)))
+            g.append(_geom("box", (0, 0, .015), (.016, .016, .001), (0.10, 0.12, 0.30, 1)))
+            g.append(_geom("box", (0, 0, .0165), (.004, .004, .001), dark))
+            g.append(_geom("box", (.017, 0, .010), (.003, .008, .004), gold))
+        # --- Raspberry Pi: board, cooler, USB/Ethernet ports, GPIO header
+        g.append(_geom("box", (0, 0, pi_z), (.0425, .028, .0008), (0.05, 0.42, 0.20, 1)))
+        g.append(_geom("box", (.006, 0, pi_z + .006), (.021, .019, .005), metal))
+        for yy in (-.018, .0, .018):
+            g.append(_geom("box", (-.036, yy, pi_z + .0085), (.009, .0068, .0075), metal))
+        g.append(_geom("box", (.008, .0245, pi_z + .005), (.0255, .0025, .004), dark))
     # --- RPLidar A1: base plate, motor, rotating head (body "lidar_head")
-    base = d.lidar_z - .034
-    for sx in (-1, 1):
-        for sy in (-1, 1):
-            g.append(f'<geom type="cylinder" fromto="{sx*.033:.3f} {sy*.026:.3f} {pi_z-.012:.3f} '
-                     f'{sx*.033:.3f} {sy*.026:.3f} {base:.3f}" size="0.0022" rgba="0.75 0.6 0.3 1" '
-                     'group="2" contype="0" conaffinity="0" mass="0"/>')
-    g.append(_geom("box", (0, 0, base), (.048, .035, .003), dark))
-    g.append(_geom("cylinder", (-.036, 0, base + .010), (.012, .010), metal))
-    g.append(_geom("cylinder", (.012, 0, base + .009), (.034, .008), dark))
-    head = (_geom("cylinder", (0, 0, 0), (.035, .012), (0.07, 0.07, 0.08, 1))
+    if "lidar" not in hidden:
+        base = d.lidar_z - .034
+        for sx in (-1, 1):
+            for sy in (-1, 1):
+                g.append(f'<geom type="cylinder" fromto="{sx*.033:.3f} {sy*.026:.3f} {pi_z-.012:.3f} '
+                         f'{sx*.033:.3f} {sy*.026:.3f} {base:.3f}" size="0.0022" rgba="0.75 0.6 0.3 1" '
+                         'group="2" contype="0" conaffinity="0" mass="0"/>')
+        g.append(_geom("box", (0, 0, base), (.048, .035, .003), dark))
+        g.append(_geom("cylinder", (-.036, 0, base + .010), (.012, .010), metal))
+        g.append(_geom("cylinder", (.012, 0, base + .009), (.034, .008), dark))
+    head = "" if "lidar" in hidden else (
+        _geom("cylinder", (0, 0, 0), (.035, .012), (0.07, 0.07, 0.08, 1))
             + _geom("box", (.031, .010, 0), (.006, .006, .007), (0.55, 0.05, 0.05, 1))
             + _geom("box", (.031, -.010, 0), (.006, .006, .007), (0.25, 0.25, 0.30, 1)))
     # --- battery, straps, downward MTF-01P
-    g.append(_geom("box", d.battery_pos, d.battery_size / 2, (0.12, 0.22, 0.55, 1)))
-    g.append(_geom("box", d.battery_pos, (.008, d.battery_size[1] / 2 + .001,
-                                          d.battery_size[2] / 2 + .001), (0.8, 0.1, 0.1, 1)))
-    s = (d.sensor_x, 0, d.sensor_z + .006)
-    g.append(_geom("box", s, (.010, .010, .005), (0.08, 0.30, 0.16, 1)))
-    for yy in (-.004, .004):
-        g.append(_geom("cylinder", (s[0], yy, d.sensor_z), (.003, .002), dark))
+    if "battery" not in hidden:
+        g.append(_geom("box", d.battery_pos, d.battery_size / 2, (0.12, 0.22, 0.55, 1)))
+        g.append(_geom("box", d.battery_pos, (.008, d.battery_size[1] / 2 + .001,
+                                              d.battery_size[2] / 2 + .001), (0.8, 0.1, 0.1, 1)))
+        s = (d.sensor_x, 0, d.sensor_z + .006)
+        g.append(_geom("box", s, (.010, .010, .005), (0.08, 0.30, 0.16, 1)))
+        for yy in (-.004, .004):
+            g.append(_geom("cylinder", (s[0], yy, d.sensor_z), (.003, .002), dark))
+    for n, c in enumerate(cad):
+        rgba = (*c.get("color", (0.15, 0.16, 0.18)), 1)
+        g.append(_geom("mesh", (0, 0, 0), (0, 0, 0), rgba, mesh=f"cad{n}"))
     # --- motors and propellers
     props = ""
     for i, ((mx, my, mz), spin) in enumerate(zip(d.motor_pos, d.motor_dir)):
-        g.append(_geom("cylinder", (mx, my, .009), (min(.014, d.prop_r * .22), .010), metal))
-        g.append(_geom("cylinder", (mx, my, .021), (.0035, .006), gold))
+        if "motors" not in hidden:
+            g.append(_geom("cylinder", (mx, my, .009), (min(.014, d.prop_r * .22), .010), metal))
+            g.append(_geom("cylinder", (mx, my, .021), (.0035, .006), gold))
         c = (0.95, 0.45, 0.10, 1) if mx > 0 else (0.75, 0.78, 0.80, 1)   # orange = front
         blades = "".join(
             _geom("box", (d.prop_r * .52 * math.cos(a), d.prop_r * .52 * math.sin(a), 0),
@@ -181,6 +272,8 @@ def _drone_xml(d, start):
             for j, a in enumerate(np.arange(d.spec["airframe"]["prop_blades"])
                                   * 2 * math.pi / d.spec["airframe"]["prop_blades"]))
         disc = _geom("cylinder", (0, 0, 0), (d.prop_r, .0006), (*c[:3], 0), name=f"disc{i}")
+        if "props" in hidden:                        # still there, but invisible
+            blades, disc = blades.replace('group="2"', 'group="4"'), disc.replace('group="2"', 'group="4"')
         props += (f'<body name="prop{i}" pos="{mx:.5f} {my:.5f} {mz + .006:.5f}">'
                   f'{blades}{disc}</body>')
     return f"""
@@ -258,6 +351,8 @@ def build(world, drone, wall_height=WALL_HEIGHT_M, timestep=1 / 1200, size=(3840
     x2, y2 = max(x2, world._w[:, 2].max()), max(y2, world._w[:, 3].max())
     cx, cy = (x1 + x2) / 2, (y1 + y2) / 2
     hx, hy = (x2 - x1) / 2 + 1.5, (y2 - y1) / 2 + 1.5
+    cad = load_cad(drone.spec)
+    files = {f"cad{n}.stl": _stl(tri) for n, (tri, _) in enumerate(cad)}
     xml = f"""
 <mujoco model="flowpilot">
   <option timestep="{timestep}" integrator="implicitfast"/>
@@ -276,6 +371,7 @@ def build(world, drone, wall_height=WALL_HEIGHT_M, timestep=1 / 1200, size=(3840
     <texture name="wall" type="2d" file="wall.png"/>
     <material name="floor" texture="floor" texrepeat="0.8 0.8" texuniform="true" reflectance="0.05"/>
     <material name="wall" texture="wall" specular="0.05" shininess="0.05"/>
+    {"".join(f'<mesh name="cad{n}" file="cad{n}.stl" inertia="shell"/>' for n in range(len(cad)))}
   </asset>
   <worldbody>
     <light pos="{cx - 1} {-cy + 1} 5.5" dir="0.15 -0.15 -1" diffuse="0.55 0.54 0.50" specular="0.2 0.2 0.2" cutoff="75" exponent="1" attenuation="1 0 0"/>
@@ -290,7 +386,7 @@ def build(world, drone, wall_height=WALL_HEIGHT_M, timestep=1 / 1200, size=(3840
     <velocimeter name="velocity" site="imu"/>
   </sensor>
 </mujoco>"""
-    return mujoco.MjModel.from_xml_string(xml, _textures())
+    return mujoco.MjModel.from_xml_string(xml, _textures() | files)
 
 
 class PropAnimator:

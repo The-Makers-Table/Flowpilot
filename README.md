@@ -15,13 +15,13 @@ A lightweight, pure-Python autonomous indoor drone stack running on a **Raspberr
 
 ### Simulation results
 
-20 simulated flights of 60 s each, five per floor plan. Start position varied by up to 0.15 m and heading by up to 5° (`python3 sim/evaluate.py --seeds 5`). A flight fails if the drone's centre comes within 0.18 m of a wall.
+20 simulated flights of 60 s each, five per floor plan. Start position varied by up to 0.15 m and heading by up to 5° (`python3 sim/evaluate.py --seeds 5`). A flight fails if the drone's centre comes within 0.35 m of a wall, which is the radius of a 450 mm frame with 10-inch propellers. The frame size is an assumption until the real one is measured.
 
 | World | Without the corner rule | With the corner rule | Closest approach |
 |---|---|---|---|
 | Empty room | 5 / 5 | 5 / 5 | 0.47 m |
-| L-shaped corridor | 5 / 5 | 5 / 5 | 0.47 m |
-| Two rooms, 1.4 m doorway | 4 / 5 | 5 / 5 | 0.47 m |
+| L-shaped corridor | 3 / 5 | 5 / 5 | 0.47 m |
+| Two rooms, 1.4 m doorway | 2 / 5 | 5 / 5 | 0.47 m |
 | Furnished room | 1 / 5 | 5 / 5 | 0.47 m |
 
 Closest approach is with the corner rule. Six longer flights (130 s) from new starts also finished without a crash, covering 32–37 m each and never closer than 0.48 m.
@@ -35,6 +35,7 @@ Closest approach is with the corner rule. Six longer flights (130 s) from new st
 
 ### Known limitations
 
+- **Little room for error.** Following the wall at 0.6 m leaves about 0.25 m between the propeller tips and the wall, and as little as 0.09 m in the MuJoCo flights. Use a larger `WALL_TARGET_DIST_M`, in a larger space, for first real flights.
 - **Normal doors are too narrow.** With a 0.6 m wall distance the drone needs an opening of about 1.2 m. It passes narrower ones by safely.
 - **Free-standing objects.** If the wall it follows belongs to a table or pillar, it circles that object forever. This is inherent to wall-following.
 - **Narrow dead ends.** The drone stops and hovers safely, but does not turn back.

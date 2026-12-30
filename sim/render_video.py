@@ -69,7 +69,7 @@ class Camera:
     def __init__(self, kind, model, data, flight, distance):
         self.kind, self.m, self.d = kind, model, data
         self.cam = mujoco.MjvCamera()
-        self.scale = flight.drone.radius / 0.18
+        self.scale = flight.drone.radius / 0.25
         self.distance = distance
         self.pos = self.yaw = self.reach = None
         w = flight.world._w

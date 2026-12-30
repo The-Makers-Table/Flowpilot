@@ -1,22 +1,25 @@
-# Cube Orange + Raspberry Pi + RPLidar A1M8 (real position-hold build).
+# S500 frame + Cube Orange + Raspberry Pi + RPLidar A1M8 (real position-hold build).
 #
 # >>> CHECK EVERY LINE MARKED "ASSUMED" AGAINST THE REAL DRONE. <<<
 # See speedybee_f405.toml for what each value means.
 
-name = "Cube Orange"
+name = "S500 + Cube Orange"
 flight_controller = "cube"
 
 [airframe]
-motor_to_motor_mm = 450             # ASSUMED: F450-size frame
-prop_diameter_in  = 9.4             # ASSUMED
+style = "s500"
+motor_to_motor_mm = 480             # S500, as listed by sellers
+prop_diameter_in  = 10.0
 prop_blades       = 2               # ASSUMED
-sensor_height_mm  = 80
+sensor_height_mm  = 150             # ASSUMED: S500 landing gear is 170-200 mm high
 
-[motor]                             # ASSUMED: typical 2212 920 KV motor, 9.4-inch prop, 4S
+[motor]                             # ASSUMED: typical 2212-2216 920 KV motor, 10-inch prop, 4S
 max_thrust_n    = 10.8
 thrust_expo     = 0.65
 time_constant_s = 0.05
 torque_ratio_m  = 0.016
+max_rpm         = 8500               # at full throttle with the propeller
+rotor_inertia_kgm2 = 9e-5            # propeller (1/12 m d^2) plus motor bell
 
 [aero]                              # ASSUMED
 drag_n_per_ms     = [0.45, 0.45, 0.60]
@@ -34,17 +37,17 @@ range_m = [0.02, 8.0]
 noise_m = 0.01
 
 [[part]]
-name = "frame and landing gear"
-mass_g = 380                        # ASSUMED
-pos_mm = [0, 0, -5]
-size_mm = [320, 320, 20]
+name = "S500 frame with landing gear"
+mass_g = 405                        # as listed by sellers
+pos_mm = [0, 0, -30]
+size_mm = [320, 320, 80]
 [[part]]
 name = "motors (4)"
-mass_g = 224                        # ASSUMED: 56 g each
+mass_g = 240                        # ASSUMED: 60 g each
 at_motors = true
 [[part]]
 name = "propellers (4) and ESCs (4)"
-mass_g = 160                        # ASSUMED
+mass_g = 150                        # ASSUMED
 at_motors = true
 [[part]]
 name = "Cube Orange with carrier board"
@@ -68,7 +71,7 @@ pos_mm = [40, 0, -15]
 size_mm = [20, 20, 12]
 [[part]]
 name = "4S battery"
-mass_g = 420                        # ASSUMED: about 4000 mAh
+mass_g = 480                        # ASSUMED: about 5000 mAh
 pos_mm = [-5, 0, -30]
 size_mm = [135, 43, 30]
 [[part]]
@@ -77,4 +80,6 @@ mass_g = 140                        # ASSUMED
 pos_mm = [0, 0, 10]
 size_mm = [120, 120, 60]
 
+# Extra ArduPilot parameters for this airframe, used in simulation only.
 [ardupilot]
+RNGFND1_GNDCLR = 0.15               # must match sensor_height_mm

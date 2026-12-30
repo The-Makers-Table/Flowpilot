@@ -45,6 +45,7 @@ class Physics:
         self.start = self.d.qpos[:3].copy()
         self.rng = np.random.default_rng(seed)
         self.speed = np.zeros(4)              # rotor speed, 0 to 1
+        self.omega = np.zeros(4)              # rotor speed, rad/s
         self.turbulence = np.zeros(3)
         self.airborne_at = None
         self.pushes, self.push = pushes, np.zeros(3)
@@ -64,13 +65,18 @@ class Physics:
         return self.d.time - self.airborne_at if self.airborne_at is not None else -1.0
 
     def _forces(self, pwm):
-        """Motor lag, thrust, reaction torque, ground effect, drag, turbulence, pushes."""
+        """Motor lag, thrust, reaction and spin-up torque, ground effect, drag, turbulence, pushes."""
         spec, d, dt = self.drone.spec, self.d, self.m.opt.timestep
         mot = spec["motor"]
         throttle = np.clip((np.asarray(pwm[:4], float) - 1000) / 1000, 0, 1)
         self.speed += (throttle - self.speed) * (1 - math.exp(-dt / mot["time_constant_s"]))
         e = mot["thrust_expo"]
         thrust = mot["max_thrust_n"] * ((1 - e) * self.speed + e * self.speed**2)
+        # A rotor that speeds up twists the body the other way. With 10-inch propellers
+        # this gives most of the quick yaw response.
+        omega = mot["max_rpm"] * math.pi / 30 * np.sqrt(thrust / mot["max_thrust_n"])
+        spin_up = mot["rotor_inertia_kgm2"] * (omega - self.omega) / dt
+        self.omega = omega
         rot = d.xmat[self.body].reshape(3, 3)
         height = max(d.xpos[self.body][2] + self.drone.motor_z, self.drone.prop_r / 2)
         thrust = thrust / (1 - (self.drone.prop_r / (4 * height))**2)      # Cheeseman-Bennett
@@ -78,7 +84,8 @@ class Physics:
         rel = self.drone.motor_pos - self.drone.com
         force = np.array([0, 0, thrust.sum()])
         torque = np.array([(rel[:, 1] * thrust).sum(), -(rel[:, 0] * thrust).sum(),
-                           -(self.drone.motor_dir * thrust).sum() * mot["torque_ratio_m"]])
+                           -(self.drone.motor_dir
+                             * (thrust * mot["torque_ratio_m"] + spin_up)).sum()])
         vel = rot.T @ d.qvel[:3]
         force = force - np.array(spec["aero"]["drag_n_per_ms"]) * vel
         world_force = rot @ force

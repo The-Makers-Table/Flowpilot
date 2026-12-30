@@ -1,27 +1,30 @@
-# SpeedyBee F405 Mini + Raspberry Pi 5 + RPLidar A1 (indoor navigation build).
+# Custom Fusion 360 frame + SpeedyBee F405 Mini + Raspberry Pi 5 + RPLidar A1
+# (indoor navigation build).
 #
 # >>> CHECK EVERY LINE MARKED "ASSUMED" AGAINST THE REAL DRONE. <<<
 # Weigh the whole drone with its battery first: total mass matters most.
 # Mass, centre of gravity and inertia are calculated from [[part]] below.
 
-name = "SpeedyBee F405 Mini"
+name = "Custom frame + SpeedyBee F405 Mini"
 flight_controller = "speedybee"     # model drawn on the frame: speedybee or cube
 
 [airframe]
-motor_to_motor_mm = 230             # ASSUMED: diagonal, typical 5-inch frame
-prop_diameter_in  = 5.0             # ASSUMED
-prop_blades       = 3               # ASSUMED
+motor_to_motor_mm = 450             # ASSUMED: diagonal. Measure it in Fusion 360
+prop_diameter_in  = 10.0
+prop_blades       = 2               # ASSUMED
 sensor_height_mm  = 80              # MTF-01P above the floor when landed (RNGFND1_GNDCLR)
 
-[motor]                             # ASSUMED: typical 2207 1750 KV motor, 5-inch prop, 4S
-max_thrust_n    = 11.8              # per motor at full throttle (1 kgf = 9.81 N)
+[motor]                             # ASSUMED: typical 2212-2216 920 KV motor, 10-inch prop, 4S
+max_thrust_n    = 10.8              # per motor at full throttle (1 kgf = 9.81 N)
 thrust_expo     = 0.65              # thrust curve, same meaning as ArduPilot MOT_THST_EXPO
-time_constant_s = 0.03              # spin-up lag
-torque_ratio_m  = 0.014             # reaction torque / thrust
+time_constant_s = 0.05              # spin-up lag
+torque_ratio_m  = 0.016             # reaction torque / thrust
+max_rpm         = 8500               # at full throttle with the propeller
+rotor_inertia_kgm2 = 9e-5            # propeller (1/12 m d^2) plus motor bell
 
 [aero]                              # ASSUMED
-drag_n_per_ms     = [0.30, 0.30, 0.40]  # drag force per m/s: forward, sideways, vertical
-turbulence_n      = 0.06            # random push from the drone's own airflow in a closed room
+drag_n_per_ms     = [0.45, 0.45, 0.60]  # drag force per m/s: forward, sideways, vertical
+turbulence_n      = 0.10            # random push from the drone's own airflow in a closed room
 
 [lidar]                             # Slamtec RPLidar A1
 height_mm  = 88                     # scan plane above the frame centre. ASSUMED
@@ -37,16 +40,16 @@ noise_m = 0.01
 # pos_mm: x forward, y left, z up, from the centre of the frame.
 [[part]]
 name = "carbon frame, screws, standoffs"
-mass_g = 135                        # ASSUMED
-pos_mm = [0, 0, 0]
-size_mm = [170, 170, 8]
+mass_g = 380                        # ASSUMED: Fusion 360 can report it (Inspect > Properties)
+pos_mm = [0, 0, -5]
+size_mm = [320, 320, 20]
 [[part]]
 name = "motors (4)"
-mass_g = 132                        # ASSUMED: 33 g each
+mass_g = 240                        # ASSUMED: 60 g each
 at_motors = true
 [[part]]
 name = "propellers (4)"
-mass_g = 18                         # ASSUMED
+mass_g = 52                         # ASSUMED: 13 g each
 at_motors = true
 [[part]]
 name = "SpeedyBee F405 Mini stack (FC + ESC)"
@@ -70,24 +73,28 @@ pos_mm = [30, 0, -10]
 size_mm = [20, 20, 12]
 [[part]]
 name = "4S battery"
-mass_g = 185                        # ASSUMED: about 1500 mAh
-pos_mm = [-8, 0, -22]
-size_mm = [75, 36, 32]
+mass_g = 420                        # ASSUMED: about 4000 mAh
+pos_mm = [-5, 0, -26]
+size_mm = [135, 43, 30]
 [[part]]
 name = "5 V BEC, wiring, mounts, legs"
-mass_g = 110                        # ASSUMED
+mass_g = 140                        # ASSUMED
 pos_mm = [0, 0, 5]
 size_mm = [120, 120, 80]
 
 # Extra ArduPilot parameters for this airframe, used in simulation only.
-# With ArduPilot's default rate gains (P = I = 0.135, D = 0.0036) this light drone
-# oscillates and climbs away in simulation. Replace these with the real drone's values
-# (Mission Planner: Config > Full Parameter List). Do NOT copy them to the real drone.
 [ardupilot]
-ATC_RAT_RLL_P = 0.06
-ATC_RAT_RLL_I = 0.06
-ATC_RAT_RLL_D = 0.0016
-ATC_RAT_PIT_P = 0.06
-ATC_RAT_PIT_I = 0.06
-ATC_RAT_PIT_D = 0.0016
-MOT_THST_HOVER = 0.18
+
+# --- Your own CAD model ---------------------------------------------------------
+# Fusion 360: right-click the component > Save As Mesh > STL (binary), unit mm.
+# Put the file in sim/drones/cad/, remove the "#" below, then check it with
+#   python sim/show_drone.py speedybee_f405
+# Repeat the block to give several bodies different colours.
+#
+# [[cad]]
+# file = "cad/frame.stl"
+# replaces = ["frame", "legs"]     # drawn parts to hide: frame legs electronics lidar
+#                                  # battery motors props
+# rotate_deg = [0, 0, 0]           # turn about x, y, z until the front faces +x, top +z
+# offset_mm = [0, 0, 0]            # then move; the model is centred automatically
+# color = [0.15, 0.16, 0.18]
